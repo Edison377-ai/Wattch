@@ -1,0 +1,12 @@
+# macOS
+.DS_Store
+
+# SwiftPM
+.build/
+.swiftpm/
+Package.resolved
+
+# 构建产物
+*.app
+*.dSYM
+*.dmg

@@ -1,0 +1,937 @@
+import AppKit
+import BatteryCore
+import SwiftUI
+
+/// 清爽双色：薄荷绿代表电池，柔紫代表充电器；琥珀黄专用于低电量模式，与菜单栏图标同色。
+private enum PowerPalette {
+    static let mint = Color(red: 0.16, green: 0.76, blue: 0.64)
+    static let violet = Color(red: 0.58, green: 0.48, blue: 0.88)
+    static let amber = Color(red: 0.95, green: 0.71, blue: 0.10)
+}
+
+// MARK: - 液态玻璃容器（macOS 26+，低版本降级为材质背景）
+
+/// 面板整体玻璃容器。
+private struct GlassPanel<Content: View>: View {
+    let content: Content
+
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    var body: some View {
+        if #available(macOS 26.0, *) {
+            GlassEffectContainer(spacing: 12) {
+                content
+                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20))
+            }
+        } else {
+            content
+                .background(RoundedRectangle(cornerRadius: 20).fill(.regularMaterial))
+                .overlay(RoundedRectangle(cornerRadius: 20).stroke(.separator, lineWidth: 1))
+        }
+    }
+}
+
+/// 内部卡片玻璃：薄荷色轻微着色。
+private struct GlassCard: ViewModifier {
+    let tint: Color?
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            let glass = Glass.regular.tint(tint)
+            content.glassEffect(glass, in: RoundedRectangle(cornerRadius: 16))
+        } else {
+            content
+                .background(RoundedRectangle(cornerRadius: 16).fill(tint ?? Color.secondary.opacity(0.08)))
+                .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.secondary.opacity(0.15), lineWidth: 1))
+        }
+    }
+}
+
+/// 胶囊形玻璃按钮：选中时用薄荷色着色。
+private struct GlassPill: ViewModifier {
+    let tint: Color?
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            let glass = tint.map { Glass.regular.tint($0).interactive() } ?? Glass.regular.interactive()
+            content.glassEffect(glass, in: Capsule())
+        } else {
+            content.background(
+                Capsule().fill(tint ?? Color.secondary.opacity(0.12))
+            )
+        }
+    }
+}
+
+public struct ContentView: View {
+    @ObservedObject var store: PowerStore
+    @ObservedObject var dockSettings = DockSettings.shared
+    @ObservedObject var menuPrefs = MenuBarPreferences.shared
+    @ObservedObject var lowPower = LowPowerModeController.shared
+    @ObservedObject var cleanup = HelperCleanup.shared
+    @State private var limitDraft: Double = 100
+    @State private var showingSettings: Bool
+
+    /// - Parameter showSettings: 初始是否显示设置页（默认主页；预览工具可传 true）。
+    public init(store: PowerStore, showSettings: Bool = false) {
+        self.store = store
+        _showingSettings = State(initialValue: showSettings)
+    }
+
+    private var snapshot: BatterySnapshot? { store.snapshot }
+
+    public var body: some View {
+        GlassPanel {
+            Group {
+                if showingSettings {
+                    settingsView
+                } else {
+                    mainView
+                }
+            }
+            .padding(14)
+            .frame(width: 330)
+        }
+        .onReceive(store.$chargeLimit) { newValue in
+            limitDraft = Double(newValue)
+        }
+    }
+
+    // MARK: - Main view
+
+    private var mainView: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            header
+
+            powerCard
+
+            chargeLimitSection
+                .padding(12)
+                .modifier(GlassCard(tint: PowerPalette.violet.opacity(0.08)))
+
+            statsGrid
+                .padding(12)
+                .modifier(GlassCard(tint: nil))
+
+            footer
+                .padding(.top, 2)
+        }
+    }
+
+    // MARK: - Header
+
+    /// 顶栏：第一行是图标 + 「wattch」+ 低电量开关 + 电量百分比 + 设置入口，
+    /// 第二行整行留给状态（充电 / 放电 / 提示），避免被开关挤到截断。
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: snapshot?.batterySymbol ?? "battery.100percent")
+                    .font(.system(size: 22))
+                    .foregroundStyle(snapshot?.effectiveCharging == true ? PowerPalette.mint : Color.primary)
+                    .frame(height: 22)
+
+                Text("wattch")
+                    .font(.headline)
+                    .fixedSize()
+
+                Spacer(minLength: 6)
+
+                LowPowerPill(
+                    isOn: lowPower.isEnabled,
+                    isWorking: lowPower.isWorking,
+                    isInteractive: lowPower.isSupported,
+                    help: lowPowerHelp
+                ) {
+                    lowPower.toggle()
+                }
+
+                Spacer(minLength: 6)
+
+                Text("\(store.percent)%")
+                    .font(.system(size: 24, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .fixedSize()
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) { showingSettings = true }
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("设置")
+            }
+
+            Text(lowPower.hint ?? statusText)
+                .font(.caption)
+                .foregroundStyle(lowPower.hint == nil ? Color.secondary : PowerPalette.amber)
+                .lineLimit(1)
+                .minimumScaleFactor(0.9)
+                .padding(.leading, 2)
+        }
+    }
+
+    /// 悬停提示：把原来那行小字说明挪到 tooltip 里，保持顶栏干净。
+    private var lowPowerHelp: String {
+        if let hint = lowPower.hint { return hint }
+        guard lowPower.isSupported else { return "本机不支持低电量模式" }
+        if !lowPower.isPasswordlessReady, !lowPower.isEnabled {
+            return "点按开启低电量模式 · 首次切换需授权一次"
+        }
+        return lowPower.isEnabled ? "低电量模式已开启 · 点按关闭" : "点按开启低电量模式"
+    }
+
+    private var statusText: String {
+        guard let s = snapshot else { return "正在读取电池数据…" }
+        if s.effectiveCharging {
+            return s.minutesToFull < 65535 && s.minutesToFull > 0
+                ? "充电中 · 约 \(s.minutesToFull) 分钟充满"
+                : "充电中"
+        }
+        if s.externalConnected {
+            return "已接电源 · 电池供电"
+        }
+        return s.minutesToEmpty < 65535 && s.minutesToEmpty > 0
+            ? "电池供电 · 约 \(s.minutesToEmpty) 分钟剩余"
+            : "电池供电"
+    }
+
+    // MARK: - Power card
+
+    private var powerCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                PulsingDot(color: PowerPalette.mint)
+                Text("系统功耗")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("实时")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.secondary.opacity(0.12)))
+            }
+
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text(snapshot.map { String(format: "%.1f", $0.systemPowerWatts) } ?? "--")
+                    .font(.system(size: 40, weight: .semibold, design: .rounded))
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [PowerPalette.mint, PowerPalette.violet],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+                Text("W")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                if snapshot != nil {
+                    Text(dominantSourceText)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(dominantSourceColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(dominantSourceColor.opacity(0.14)))
+                }
+            }
+
+            if snapshot != nil {
+                PowerFlowView(
+                    chargerTotalWatts: snapshot?.chargerTotalWatts ?? 0,
+                    chargerSystemWatts: snapshot?.chargerSystemWatts ?? 0,
+                    batteryChargingWatts: snapshot?.batteryChargingWatts ?? 0,
+                    batteryDischargingWatts: snapshot?.batteryDischargingWatts ?? 0,
+                    systemPowerWatts: snapshot?.systemPowerWatts ?? 0,
+                    externalConnected: snapshot?.externalConnected ?? false
+                )
+            }
+        }
+        .padding(12)
+        .modifier(GlassCard(tint: PowerPalette.mint.opacity(0.16)))
+    }
+
+    private var dominantSourceText: String {
+        let battery = snapshot?.batteryShare ?? 0
+        let charger = snapshot?.chargerShare ?? 0
+        guard battery + charger > 0.01 else { return "暂无负载" }
+        return battery >= charger ? "电池为主" : "充电器为主"
+    }
+
+    private var dominantSourceColor: Color {
+        let battery = snapshot?.batteryShare ?? 0
+        let charger = snapshot?.chargerShare ?? 0
+        guard battery + charger > 0.01 else { return .secondary }
+        return battery >= charger ? PowerPalette.mint : PowerPalette.violet
+    }
+
+    // MARK: - Charge limit
+
+    private var chargeLimitSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("充电上限")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("\(store.chargeLimit)%")
+                    .font(.system(size: 18, weight: .semibold, design: .rounded))
+                    .foregroundStyle(PowerPalette.mint)
+            }
+
+            LimitSlider(value: $limitDraft) { value in
+                store.setChargeLimit(Int(value.rounded()))
+            }
+
+            HStack {
+                Text("80%").font(.caption2).foregroundStyle(.secondary)
+                Spacer()
+                Text("100%").font(.caption2).foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 8) {
+                presetButton(title: "80%", value: 80)
+                presetButton(title: "100%", value: 100)
+                Spacer()
+            }
+
+            if let message = store.chargeLimitMessage {
+                Text(message)
+                    .font(.caption2)
+                    .foregroundStyle(PowerPalette.violet)
+            }
+
+            Divider()
+                .overlay(Color.secondary.opacity(0.15))
+                .padding(.vertical, 2)
+
+            chargeGuardRow
+        }
+    }
+
+    // MARK: - 充电上限的自动控制
+
+    /// 只读状态行：到上限自动停止充电，回落到上限及以下自动恢复充电。
+    private var chargeGuardRow: some View {
+        HStack(alignment: .top, spacing: 7) {
+            Image(systemName: store.isChargePaused ? "pause.circle.fill" : "bolt.fill")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(store.isChargePaused ? PowerPalette.amber : PowerPalette.mint)
+                .frame(width: 14)
+
+            Text(store.chargeGuardText)
+                .font(.caption2)
+                .foregroundStyle(store.isChargePaused ? PowerPalette.amber : Color.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .help("电量到达设定上限时自动停止充电；回落到上限及以下时自动恢复充电。")
+    }
+
+    private func presetButton(title: String, value: Int) -> some View {
+        let selected = store.chargeLimit == value
+        return Text(title)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(selected ? Color.white : PowerPalette.mint)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .modifier(GlassPill(tint: selected ? PowerPalette.mint : nil))
+            .onTapGesture {
+                limitDraft = Double(value)
+                store.setChargeLimit(value)
+            }
+    }
+
+    // MARK: - Stats
+
+    private var statsGrid: some View {
+        LazyVGrid(
+            columns: [
+                GridItem(.flexible(), spacing: 12),
+                GridItem(.flexible(), spacing: 12)
+            ],
+            spacing: 10
+        ) {
+            StatCell(title: "当前电量", value: "\(snapshot?.percent ?? 0)%")
+            StatCell(title: "循环次数", value: "\(snapshot?.cycleCount ?? 0) 次")
+            StatCell(title: "设计额定容量", value: "\(snapshot?.designCapacity ?? 0) mAh")
+            StatCell(title: "当前实际容量", value: "\(snapshot?.fullChargeCapacity ?? 0) mAh")
+            StatCell(title: "电池健康度", value: "\(snapshot?.healthPercent ?? 0)%")
+            StatCell(title: "剩余容量", value: "\(snapshot?.remainingCapacity ?? 0) mAh")
+        }
+    }
+
+    // MARK: - Dock setting
+
+    private var dockSettingRow: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "dock.rectangle")
+                .font(.system(size: 13))
+                .foregroundStyle(PowerPalette.mint)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Dock 栏图标")
+                    .font(.caption)
+                Text("关闭后仅保留菜单栏图标")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            DockToggle(isOn: $dockSettings.showInDock)
+        }
+    }
+
+    // MARK: - 残留授权清理
+
+    private var cleanupRow: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Image(systemName: "trash")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Color.secondary)
+                Text("清理旧版授权")
+                    .font(.caption)
+                Spacer()
+                if cleanup.isWorking {
+                    ProgressView().controlSize(.mini).scaleEffect(0.7)
+                } else {
+                    Text("清理")
+                        .font(.caption2)
+                        .foregroundStyle(PowerPalette.violet)
+                        .onTapGesture { Task { await cleanup.remove() } }
+                }
+            }
+
+            Text(cleanup.errorText
+                 ?? "旧版「放电模式」曾安装 root 助手与免密授权，该功能已移除，建议清理（需授权一次）。")
+                .font(.caption2)
+                .foregroundStyle(cleanup.errorText == nil ? Color.secondary : PowerPalette.amber)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    // MARK: - Footer
+
+    private var footer: some View {
+        HStack {
+            Spacer()
+            Text("退出")
+                .font(.caption)
+                .foregroundStyle(PowerPalette.violet)
+                .onTapGesture {
+                    NSApplication.shared.terminate(nil)
+                }
+        }
+    }
+
+    // MARK: - Settings view
+
+    private var settingsView: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // 标题栏 + 返回
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) { showingSettings = false }
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(PowerPalette.mint)
+                }
+                .buttonStyle(.plain)
+
+                Text("设置")
+                    .font(.headline)
+
+                Spacer()
+
+                Image(systemName: "gearshape")
+                    .font(.system(size: 14))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.bottom, 2)
+
+            // 图标样式三选一
+            VStack(alignment: .leading, spacing: 8) {
+                Text("菜单栏图标样式")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 8) {
+                    ForEach(MenuBarStyle.allCases) { style in
+                        styleOption(style)
+                    }
+                }
+            }
+            .padding(12)
+            .modifier(GlassCard(tint: PowerPalette.mint.opacity(0.08)))
+
+            // Dock 开关
+            dockSettingRow
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .modifier(GlassCard(tint: nil))
+
+            // 旧版放电模式留下的授权（仅当确实存在时显示）
+            if cleanup.isInstalled {
+                cleanupRow
+                    .padding(12)
+                    .modifier(GlassCard(tint: nil))
+            }
+
+            // 退出
+            HStack {
+                Spacer()
+                Text("退出应用")
+                    .font(.caption)
+                    .foregroundStyle(PowerPalette.violet)
+                    .onTapGesture {
+                        NSApplication.shared.terminate(nil)
+                    }
+                Spacer()
+            }
+            .padding(.vertical, 8)
+            .modifier(GlassCard(tint: PowerPalette.violet.opacity(0.08)))
+        }
+    }
+
+    /// 单个图标样式选项卡片（含小预览）。
+    private func styleOption(_ style: MenuBarStyle) -> some View {
+        let selected = menuPrefs.style == style
+        return VStack(spacing: 6) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(selected ? PowerPalette.mint.opacity(0.16) : Color.secondary.opacity(0.08))
+                stylePreview(style)
+            }
+            .frame(height: 40)
+
+            Text(style.rawValue)
+                .font(.caption2)
+                .foregroundStyle(selected ? PowerPalette.mint : .secondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 8)
+        .padding(.horizontal, 4)
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(selected ? PowerPalette.mint : Color.clear, lineWidth: 1.5)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            menuPrefs.style = style
+        }
+    }
+
+    /// 三种样式的缩略预览。
+    @ViewBuilder
+    private func stylePreview(_ style: MenuBarStyle) -> some View {
+        switch style {
+        case .inside:
+            ZStack {
+                RoundedRectangle(cornerRadius: 3)
+                    .stroke(Color.primary.opacity(0.75), lineWidth: 1.2)
+                    .frame(width: 26, height: 14)
+                Text("68")
+                    .font(.system(size: 8, weight: .bold))
+            }
+        case .outside:
+            HStack(spacing: 2) {
+                Image(systemName: "battery.75percent")
+                    .font(.system(size: 13))
+                Text("68%")
+                    .font(.system(size: 10))
+            }
+        case .numberOnly:
+            Text("68%")
+                .font(.system(size: 12, weight: .medium))
+        }
+    }
+}
+
+/// 功率流向：左边是「输入来源」，右边是「去向 / 消耗」。
+///
+/// - 充电器功率足以覆盖系统负载时：左侧只有「充电器功率」，右侧拆成「系统使用」+「充入电池」。
+/// - 充电器功率不足（电池同时在放电）或未接电源时：左侧上下排列「充电器功率」与「电池输出」，
+///   右侧只显示一栏「系统功耗」（即系统实时总消耗）。
+private struct PowerFlowView: View {
+    let chargerTotalWatts: Double
+    let chargerSystemWatts: Double
+    let batteryChargingWatts: Double
+    let batteryDischargingWatts: Double
+    let systemPowerWatts: Double
+    let externalConnected: Bool
+
+    private var hasCharger: Bool { externalConnected && chargerTotalWatts > 0.05 }
+    private var batteryAssists: Bool { batteryDischargingWatts > 0.05 }
+    /// 充电器是否独自承担了全部系统负载（此时才有「充入电池」这一档）。
+    private var chargerCoversSystem: Bool { hasCharger && !batteryAssists }
+
+    private var splitSum: Double { max(chargerSystemWatts, 0) + max(batteryChargingWatts, 0) }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 6) {
+                if hasCharger {
+                    sourceTile(
+                        title: "充电器功率",
+                        watts: chargerTotalWatts,
+                        color: PowerPalette.violet
+                    )
+                }
+                if batteryAssists || !hasCharger {
+                    sourceTile(
+                        title: "电池输出",
+                        watts: batteryDischargingWatts,
+                        color: PowerPalette.mint
+                    )
+                }
+            }
+
+            FlowChevrons()
+
+            VStack(alignment: .leading, spacing: 7) {
+                if chargerCoversSystem {
+                    flowRow(
+                        title: "系统使用",
+                        watts: chargerSystemWatts,
+                        color: PowerPalette.violet,
+                        ratio: splitSum > 0.01 ? chargerSystemWatts / splitSum : 0
+                    )
+                    flowRow(
+                        title: "充入电池",
+                        watts: batteryChargingWatts,
+                        color: PowerPalette.mint,
+                        ratio: splitSum > 0.01 ? batteryChargingWatts / splitSum : 0
+                    )
+                } else {
+                    flowRow(
+                        title: "系统功耗",
+                        watts: systemPowerWatts,
+                        color: nil,
+                        ratio: 1
+                    )
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilityText)
+    }
+
+    private var accessibilityText: String {
+        if chargerCoversSystem {
+            return String(
+                format: "充电器功率 %.1f W，其中系统使用 %.1f W，充入电池 %.1f W",
+                chargerTotalWatts, chargerSystemWatts, batteryChargingWatts
+            )
+        }
+        if hasCharger {
+            return String(
+                format: "充电器功率 %.1f W，电池输出 %.1f W，系统功耗 %.1f W",
+                chargerTotalWatts, batteryDischargingWatts, systemPowerWatts
+            )
+        }
+        return String(
+            format: "电池输出 %.1f W，系统功耗 %.1f W",
+            batteryDischargingWatts, systemPowerWatts
+        )
+    }
+
+    // MARK: - 左侧来源块
+
+    private func sourceTile(
+        title: String,
+        watts: Double,
+        color: Color
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.white.opacity(0.85))
+                .lineLimit(1)
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(String(format: "%.1f", watts))
+                    .font(.system(size: 19, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white)
+                Text("W")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.85))
+            }
+        }
+        .frame(width: 88, alignment: .leading)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 12)
+                .fill(
+                    LinearGradient(
+                        colors: [color, color.opacity(0.78)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+        )
+    }
+
+    // MARK: - 右侧去向行
+
+    /// `color` 为 nil 时用薄荷→柔紫渐变，表示「系统总消耗」这一汇总项。
+    private func flowRow(
+        title: String,
+        watts: Double,
+        color: Color?,
+        ratio: Double
+    ) -> some View {
+        let clamped = min(max(ratio, 0), 1)
+        let barStyle: AnyShapeStyle = color.map { AnyShapeStyle($0) }
+            ?? AnyShapeStyle(
+                LinearGradient(
+                    colors: [PowerPalette.mint, PowerPalette.violet],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+            )
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(barStyle)
+                    .frame(width: 6, height: 6)
+                Text(title)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(String(format: "%.1f W", watts))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.secondary.opacity(0.14))
+                    Capsule()
+                        .fill(barStyle)
+                        .frame(width: geo.size.width * clamped)
+                }
+            }
+            .frame(height: 5)
+            .animation(.easeInOut(duration: 0.25), value: clamped)
+        }
+    }
+}
+
+/// 中间的「流向」指示：三重箭头由左向右依次点亮，直观表达功率从来源流向去向。
+private struct FlowChevrons: View {
+    var body: some View {
+        // 30fps 足够表现「流动 / 呼吸」这类装饰动画，比默认跟随屏幕刷新省一半以上的绘制。
+        TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
+            let t = timeline.date.timeIntervalSinceReferenceDate
+            HStack(spacing: 1) {
+                ForEach(0..<3, id: \.self) { index in
+                    // 每个箭头错开 1/3 周期，形成向右流动的波。
+                    let phase = (t * 1.1 - Double(index) / 3.0)
+                        .truncatingRemainder(dividingBy: 1.0)
+                    let wave = max(0, 1 - abs(phase - 0.5) * 3.2)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(
+                            LinearGradient(
+                                colors: [PowerPalette.mint, PowerPalette.violet],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .opacity(0.28 + 0.72 * wave)
+                        .scaleEffect(0.92 + 0.12 * wave)
+                }
+            }
+        }
+        .frame(width: 30)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct PulsingDot: View {
+    let color: Color
+
+    var body: some View {
+        // 30fps 足够表现「流动 / 呼吸」这类装饰动画，比默认跟随屏幕刷新省一半以上的绘制。
+        TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
+            let t = timeline.date.timeIntervalSinceReferenceDate
+            let wave = CGFloat(sin(t * 3.2))
+            Circle()
+                .fill(color)
+                .frame(width: 6, height: 6)
+                .overlay(
+                    Circle()
+                        .stroke(color.opacity(0.45), lineWidth: 1)
+                        .scaleEffect(1.6 + wave * 0.35)
+                )
+                .scaleEffect(0.96 + wave * 0.04)
+        }
+        .frame(width: 12, height: 12)
+    }
+}
+
+/// 自绘滑块，避免原生 NSSlider 在菜单栏面板中的渲染差异。
+private struct LimitSlider: View {
+    @Binding var value: Double
+    let onCommit: (Double) -> Void
+
+    private let minimum = 80.0
+    private let maximum = 100.0
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = geo.size.width
+            let fraction = min(max((value - minimum) / (maximum - minimum), 0), 1)
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.secondary.opacity(0.12))
+                Capsule()
+                    .fill(PowerPalette.mint.opacity(0.22))
+                    .frame(width: width * fraction)
+                Circle()
+                    .fill(Color.white)
+                    .overlay(
+                        Circle().stroke(PowerPalette.mint, lineWidth: 2)
+                    )
+                    .shadow(radius: 2, y: 1)
+                    .frame(width: 16, height: 16)
+                    .offset(x: width * fraction - 8)
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { gesture in
+                        let x = min(max(gesture.location.x, 0), width)
+                        let raw = minimum + (x / max(width, 1)) * (maximum - minimum)
+                        value = raw.rounded()
+                    }
+                    .onEnded { _ in onCommit(value) }
+            )
+        }
+        .frame(height: 16)
+    }
+}
+
+/// 顶栏低电量开关：胶囊里直接写「低电量」三字，点按即切换；
+/// 开启时底色、描边和文字一起平滑过渡成琥珀黄，滑块同时从左侧滑到右侧。
+/// 开关进行中（调用 pmset / 等待授权）时，滑块位置换成一个小转圈，避免状态来回跳。
+private struct LowPowerPill: View {
+    let isOn: Bool
+    let isWorking: Bool
+    let isInteractive: Bool
+    let help: String
+    let action: () -> Void
+
+    private let width: CGFloat = 62
+    private let height: CGFloat = 22
+    private let knob: CGFloat = 17
+    /// 滑块左右行程与文字左右偏移，由胶囊宽度推出，保证胶囊内两侧空间对称。
+    private var travel: CGFloat { (width - knob) / 2 - 2 }
+    private var textOffset: CGFloat { travel / 2 }
+
+    var body: some View {
+        ZStack {
+            Capsule()
+                .fill(isOn ? PowerPalette.amber : Color.secondary.opacity(0.16))
+                .overlay(
+                    Capsule().stroke(
+                        isOn ? PowerPalette.amber.opacity(0.9) : Color.secondary.opacity(0.18),
+                        lineWidth: 1
+                    )
+                )
+                .shadow(color: isOn ? PowerPalette.amber.opacity(0.45) : .clear, radius: 6, y: 1)
+
+            Text("低电量")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(isOn ? Color.black.opacity(0.74) : Color.secondary)
+                .offset(x: isOn ? -textOffset : textOffset)
+
+            Group {
+                if isWorking {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.6)
+                } else {
+                    Circle()
+                        .fill(Color.white)
+                        .shadow(color: .black.opacity(0.16), radius: 1.2, y: 0.6)
+                }
+            }
+            .frame(width: knob, height: knob)
+            .offset(x: isOn ? travel : -travel)
+        }
+        .frame(width: width, height: height)
+        .contentShape(Capsule())
+        .onTapGesture {
+            guard !isWorking else { return }
+            action()
+        }
+        .opacity(isInteractive ? 1 : 0.45)
+        .allowsHitTesting(isInteractive)
+        // 颜色与滑块位置一起渐变，时长稍长一点，让「变黄」看得见过程。
+        .animation(.easeInOut(duration: 0.38), value: isOn)
+        .animation(.easeInOut(duration: 0.2), value: isWorking)
+        .help(help)
+        .accessibilityElement()
+        .accessibilityLabel("低电量模式")
+        .accessibilityValue(isOn ? "已开启" : "已关闭")
+        .accessibilityAddTraits(.isButton)
+    }
+}
+
+/// 自绘开关，避免原生 Toggle 在菜单栏面板 / 离屏渲染中的样式差异。
+private struct DockToggle: View {
+    @Binding var isOn: Bool
+
+    private let width: CGFloat = 36
+    private let height: CGFloat = 20
+
+    var body: some View {
+        ZStack(alignment: isOn ? .trailing : .leading) {
+            Capsule()
+                .fill(isOn ? PowerPalette.mint : Color.secondary.opacity(0.28))
+            Circle()
+                .fill(Color.white)
+                .frame(width: height - 4, height: height - 4)
+                .shadow(radius: 1, y: 0.5)
+                .padding(.horizontal, 2)
+        }
+        .frame(width: width, height: height)
+        .contentShape(Capsule())
+        .onTapGesture {
+            withAnimation(.easeInOut(duration: 0.18)) { isOn.toggle() }
+        }
+        .accessibilityLabel("Dock 栏图标")
+        .accessibilityValue(isOn ? "显示" : "隐藏")
+    }
+}
+
+private struct StatCell: View {
+    let title: String
+    let value: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(size: 12, weight: .medium))
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}

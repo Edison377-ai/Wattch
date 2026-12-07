@@ -1,0 +1,408 @@
+import AppKit
+import BatteryUI
+import IOKit.ps
+import ObjectiveC
+import SwiftUI
+
+// MARK: - 入口（纯 AppKit，避免 SwiftUI Settings scene 弹出空白窗口）
+@main
+struct WattchMain {
+    @MainActor
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.run()
+    }
+}
+
+// MARK: - 自定义状态栏按钮：明确区分左键 / 右键
+// NSStatusBarButton 上挂 NSClickGestureRecognizer 会吞掉左键事件，
+// 而设置 button.menu 会让左键行为依 macOS 版本变化。子类化重写 mouseDown
+// 是最可靠的方式：左键开面板、右键弹菜单，完全由代码控制。
+final class BatteryStatusBarButton: NSStatusBarButton {
+    static var onMouseDown: ((_ isRight: Bool) -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        let isRight = event.type == .rightMouseDown || event.modifierFlags.contains(.control)
+        BatteryStatusBarButton.onMouseDown?(isRight)
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let store = PowerStore()
+    private var statusItem: NSStatusItem?
+    private var popover: NSPopover?
+    private var statusMenu: NSMenu?
+    /// 右键菜单里需要回写勾选状态的项（风格变了 / Dock 开关变了之后菜单不会自动刷新）。
+    private var dockMenuItem: NSMenuItem?
+    private var styleMenuItems: [MenuBarStyle: NSMenuItem] = [:]
+    private var percentTimer: Timer?
+    private var powerTimer: Timer?
+    private var powerSourceRunLoopSource: CFRunLoopSource?
+    /// 管理员授权期间被替换的 popover 行为，用于事后恢复。
+    private var pinnedPopoverBehavior: NSPopover.Behavior?
+    /// 上一次绘制菜单栏时的状态签名：完全相同就跳过重建 NSImage。
+    private var lastMenuBarSignature: String?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // 应用持久化的 Dock 图标设置（关闭时为 accessory，不占 Dock）。
+        applyDockPolicy(showInDock: DockSettings.shared.showInDock)
+
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = item.button {
+            // isa-swizzling：把系统创建的按钮替换为自定义子类（子类无新增存储属性，安全）。
+            object_setClass(button, BatteryStatusBarButton.self)
+        }
+        statusItem = item
+        buildStatusMenu()
+        BatteryStatusBarButton.onMouseDown = { [weak self] isRight in
+            guard let self else { return }
+            if isRight {
+                self.showStatusMenu()
+            } else {
+                self.togglePopover()
+            }
+        }
+        updateMenuBar()
+
+        // 设置界面切换图标样式后，立即重绘菜单栏。
+        NotificationCenter.default.addObserver(
+            forName: .batteryPowerStyleDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.updateMenuBar() }
+        }
+
+        // 低电量模式（省电模式）开关时立即换色。
+        NotificationCenter.default.addObserver(
+            forName: .NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.updateMenuBar() }
+        }
+
+        // 插拔充电器时先补一次采样，再重绘，颜色能立刻跟随充放电状态。
+        NotificationCenter.default.addObserver(
+            forName: .batteryPowerPowerSourceDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.store.refreshPower()
+                self.updateMenuBar()
+            }
+        }
+        startPowerSourceMonitor()
+
+        // 切换低电量模式会弹出管理员授权框，期间临时把面板改为常驻，避免它被授权框顶掉。
+        NotificationCenter.default.addObserver(
+            forName: .batteryPowerAuthorizationWillShow,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, let popover = self.popover else { return }
+                self.pinnedPopoverBehavior = popover.behavior
+                popover.behavior = .applicationDefined
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: .batteryPowerAuthorizationDidHide,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, let popover = self.popover else { return }
+                popover.behavior = self.pinnedPopoverBehavior ?? .transient
+                self.pinnedPopoverBehavior = nil
+            }
+        }
+
+        // Dock 图标开关（设置页与右键菜单共用同一条通知）。
+        NotificationCenter.default.addObserver(
+            forName: DockSettings.didChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.applyDockPolicy(showInDock: DockSettings.shared.showInDock)
+                self.dockMenuItem?.state = DockSettings.shared.showInDock ? .on : .off
+            }
+        }
+
+        let panel = NSPopover()
+        panel.contentSize = NSSize(width: 330, height: 600)
+        panel.behavior = .transient
+        panel.animates = true
+        let hosting = NSHostingController(rootView: ContentView(store: store))
+        hosting.view.wantsLayer = true
+        hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
+        panel.contentViewController = hosting
+        panel.delegate = self
+        popover = panel
+
+        startPercentTimer()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        stopPercentTimer()
+        stopPowerTimer()
+    }
+
+    // 点击 Dock 图标时重新打开面板。
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard let popover, !popover.isShown else { return true }
+        showPopover()
+        return true
+    }
+
+    // MARK: - Popover
+
+    private func showPopover() {
+        guard let popover, let button = statusItem?.button else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        store.refreshAll()
+        LowPowerModeController.shared.refreshState()
+        updateMenuBar()
+        // 面板展开期间由 0.5 秒定时器负责采样，5 秒定时器可以停掉，避免重复读 IOKit。
+        stopPercentTimer()
+        startPowerTimer()
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+    }
+
+    private func togglePopover() {
+        guard let popover else { return }
+        if popover.isShown {
+            popover.close()
+            return
+        }
+        showPopover()
+    }
+
+    // MARK: - Dock 图标显隐
+
+    /// 切换 `NSApplication.ActivationPolicy`。
+    ///
+    /// 这里有两个必须同时处理的坑：
+    /// 1. 切到 `.accessory` 会让应用立刻失活，`transient` 面板会被系统顺手收走 ——
+    ///    表现就是「关掉 Dock 图标，面板跟着消失」。所以切换期间把面板行为临时钉成
+    ///    `.applicationDefined`，切完再激活一次，把键盘焦点还给面板。
+    /// 2. 切到 `.regular` 时只改策略，Dock 磁贴不会立刻出现（要等应用下一次活跃），
+    ///    表现就是「打开开关，Dock 里没有图标」。所以切换后主动 `activate` 一次。
+    private func applyDockPolicy(showInDock: Bool) {
+        let target: NSApplication.ActivationPolicy = showInDock ? .regular : .accessory
+        guard NSApp.activationPolicy() != target else { return }
+
+        let panelShown = popover?.isShown == true
+        let originalBehavior = popover?.behavior
+        if panelShown {
+            popover?.behavior = .applicationDefined
+        }
+
+        NSApp.setActivationPolicy(target)
+
+        // 放到下一轮 runloop：策略刚生效时 Dock 还没重建磁贴，同步激活会被吞掉。
+        DispatchQueue.main.async { [weak self] in
+            NSApp.activate(ignoringOtherApps: true)
+            guard let self, panelShown, let popover = self.popover else { return }
+            // 重新拿回键盘焦点；不重新 show，避免面板闪一下。
+            popover.contentViewController?.view.window?.makeKey()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                popover.behavior = originalBehavior ?? .transient
+            }
+        }
+    }
+
+    // MARK: - Menu bar
+
+    private func updateMenuBar() {
+        guard let button = statusItem?.button else { return }
+        let charging = store.snapshot?.effectiveCharging == true
+        // 优先级：充电（绿）> 低电量模式（黄）> 常规（跟随菜单栏前景色）。
+        let tint = MenuBarTint.resolve(
+            charging: charging,
+            lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled
+        )
+        let percent = store.percent
+        let style = MenuBarPreferences.shared.style
+
+        let signature = "\(style.rawValue)|\(percent)|\(tint)"
+        guard signature != lastMenuBarSignature else { return }
+        lastMenuBarSignature = signature
+
+        switch style {
+        case .inside:
+            button.title = ""
+            button.attributedTitle = NSAttributedString(string: "")
+            button.image = MenuBarIconFactory.batteryWithInnerNumber(percent: percent, tint: tint)
+        case .outside:
+            button.title = "\(percent)%"
+            button.attributedTitle = NSAttributedString(string: "\(percent)%")
+            button.image = MenuBarIconFactory.symbolImage(
+                named: batterySymbol,
+                tint: tint,
+                accessibility: "电池电量 \(percent)%\(tint.accessibilitySuffix)"
+            )
+            button.imagePosition = .imageLeft
+        case .numberOnly:
+            button.image = nil
+            button.title = "\(percent)%"
+            // 只显示数字时没有图标，直接把数字本身着色，保证状态依然可见。
+            if let color = tint.color {
+                button.attributedTitle = NSAttributedString(
+                    string: "\(percent)%",
+                    attributes: [
+                        .foregroundColor: color,
+                        .font: NSFont.systemFont(ofSize: 13, weight: .regular)
+                    ]
+                )
+            } else {
+                button.attributedTitle = NSAttributedString(string: "\(percent)%")
+            }
+        }
+    }
+
+    /// 无快照（启动瞬间）时按电量给一个兜底图标；有快照时直接用快照自带的符号，避免两处分档逻辑。
+    private var batterySymbol: String {
+        store.snapshot?.batterySymbol ?? "battery.100percent"
+    }
+
+    // MARK: - Status bar menu (right click)
+
+    private func buildStatusMenu() {
+        let menu = NSMenu()
+
+        let styleItem = NSMenuItem(title: "图标样式", action: nil, keyEquivalent: "")
+        let submenu = NSMenu()
+        for style in MenuBarStyle.allCases {
+            let item = NSMenuItem(title: style.rawValue, action: #selector(selectStyle(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = style
+            item.state = (style == MenuBarPreferences.shared.style) ? .on : .off
+            styleMenuItems[style] = item
+            submenu.addItem(item)
+        }
+        styleItem.submenu = submenu
+        menu.addItem(styleItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        let dockItem = NSMenuItem(
+            title: "在 Dock 栏显示图标",
+            action: #selector(toggleDockFromMenu(_:)),
+            keyEquivalent: ""
+        )
+        dockItem.target = self
+        dockItem.state = DockSettings.shared.showInDock ? .on : .off
+        dockMenuItem = dockItem
+        menu.addItem(dockItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        let quitItem = NSMenuItem(title: "退出", action: #selector(quitApp), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        statusMenu = menu
+    }
+
+    private func showStatusMenu() {
+        guard let menu = statusMenu, let button = statusItem?.button else { return }
+        // 菜单是常驻对象，设置页/面板里改过的状态不会自动同步，弹出前先对齐一次。
+        let currentStyle = MenuBarPreferences.shared.style
+        for (style, item) in styleMenuItems {
+            item.state = (style == currentStyle) ? .on : .off
+        }
+        dockMenuItem?.state = DockSettings.shared.showInDock ? .on : .off
+        // 把菜单第一项对准按钮底部，菜单自然向下展开；传入 nil 会用左上角对齐
+        // 而 button.bounds.height 会把它顶到屏幕外，导致菜单被截断。
+        menu.popUp(positioning: menu.items.first, at: NSPoint(x: 0, y: 0), in: button)
+    }
+
+    @objc private func selectStyle(_ sender: NSMenuItem) {
+        guard let style = sender.representedObject as? MenuBarStyle else { return }
+        MenuBarPreferences.shared.style = style
+        updateMenuBar()
+        buildStatusMenu()
+    }
+
+    @objc private func toggleDockFromMenu(_ sender: NSMenuItem) {
+        DockSettings.shared.showInDock.toggle()
+        sender.state = DockSettings.shared.showInDock ? .on : .off
+    }
+
+    @objc private func quitApp() {
+        NSApplication.shared.terminate(nil)
+    }
+
+    // MARK: - Timers
+
+    /// 监听系统电源状态（插拔充电器），把变化转成 App 内通知。
+    private func startPowerSourceMonitor() {
+        guard powerSourceRunLoopSource == nil else { return }
+        let callback: IOPowerSourceCallbackType = { _ in
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .batteryPowerPowerSourceDidChange, object: nil)
+            }
+        }
+        guard let source = IOPSNotificationCreateRunLoopSource(callback, nil)?.takeRetainedValue() else {
+            return
+        }
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        powerSourceRunLoopSource = source
+    }
+
+    private func startPercentTimer() {
+        stopPercentTimer()
+        let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.store.refreshPercent()
+                self?.updateMenuBar()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        percentTimer = timer
+    }
+
+    private func stopPercentTimer() {
+        percentTimer?.invalidate()
+        percentTimer = nil
+    }
+
+    private func startPowerTimer() {
+        stopPowerTimer()
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.store.refreshPower()
+                self?.updateMenuBar()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        powerTimer = timer
+    }
+
+    private func stopPowerTimer() {
+        powerTimer?.invalidate()
+        powerTimer = nil
+    }
+}
+
+// MARK: - NSPopoverDelegate
+
+extension AppDelegate: NSPopoverDelegate {
+    func popoverDidClose(_ notification: Notification) {
+        // 授权框异常退出时可能没收到「已消失」通知，这里兜底还原，否则面板从此不自动收起。
+        if let original = pinnedPopoverBehavior {
+            popover?.behavior = original
+            pinnedPopoverBehavior = nil
+        }
+        stopPowerTimer()
+        startPercentTimer()
+    }
+}

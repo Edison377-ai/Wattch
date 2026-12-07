@@ -1,0 +1,185 @@
+import BatteryCore
+import Foundation
+import SwiftUI
+
+@MainActor
+public final class PowerStore: ObservableObject {
+    @Published public private(set) var snapshot: BatterySnapshot?
+    @Published public private(set) var percent: Int = 0
+    @Published public private(set) var chargeLimit: Int = 100
+    @Published public private(set) var chargeLimitSupported: Bool = false
+    @Published public private(set) var chargeLimitMessage: String?
+
+    /// 最近一帧「端测量有效」的快照，用于拔插电源瞬间的功率兜底。
+    private var lastGoodPower: BatterySnapshot?
+    private var lastGoodPowerAt: Date = .distantPast
+
+    /// 用户上次设定的充电上限（跨启动保留，用于启动时把系统设置重新应用回去）。
+    private static let limitDefaultsKey = "BatteryPower.chargeLimit"
+    private var didReassertLimit = false
+    /// 维持充电上限的节流时间：每 60 秒最多核对一次，避免频繁调用系统私有接口。
+    private var lastLimitEnforce = Date.distantPast
+
+    public init() {
+        percent = BatteryReader.readPercent() ?? 0
+        refreshAll()
+    }
+
+    /// 面板打开时的高频采样：功耗与容量。
+    ///
+    /// 拔掉 / 插入电源的瞬间，IOKit 会短暂读不到电流，或者整个服务暂时不可用。
+    /// 这里绝不用「读不到」去覆盖上一帧，否则界面上的瓦数会整块闪成 0；
+    /// 端测量不可用时短时沿用上一帧的功率，等驱动恢复后再切回真实值。
+    public func refreshPower() {
+        guard let fresh = BatteryReader.read() else {
+            PowerDiagnostics.log("READ_NIL 保留上一帧")
+            return
+        }
+
+        let resolved: BatterySnapshot
+        if fresh.hasUsablePowerReading {
+            resolved = fresh
+            lastGoodPower = fresh
+            lastGoodPowerAt = Date()
+        } else if let previous = lastGoodPower,
+                  Date().timeIntervalSince(lastGoodPowerAt) < Self.staleReuseWindow {
+            resolved = fresh.inheritingPower(from: previous)
+            PowerDiagnostics.log(
+                "STALE_REUSE ext=\(fresh.externalConnected) charging=\(fresh.isCharging)"
+                + " volt=\(fresh.voltage) amp=\(fresh.instantAmperage) pct=\(fresh.percent)"
+                + " load=\(fresh.systemLoadMilliwatts) in=\(fresh.systemPowerInMilliwatts)"
+                + " batt=\(fresh.batteryTelemetryMilliwatts)"
+                + " -> load=\(resolved.systemLoadMilliwatts) battery=\(resolved.batteryTelemetryMilliwatts)"
+            )
+        } else {
+            resolved = fresh
+            PowerDiagnostics.log(
+                "STALE_NO_CACHE ext=\(fresh.externalConnected) volt=\(fresh.voltage) amp=\(fresh.instantAmperage)"
+                + " load=\(fresh.systemLoadMilliwatts) in=\(fresh.systemPowerInMilliwatts)"
+                + " batt=\(fresh.batteryTelemetryMilliwatts)"
+            )
+        }
+
+        if resolved.externalConnected != lastExternalConnected {
+            PowerDiagnostics.log(
+                "POWER_STATE externalConnected=\(resolved.externalConnected)"
+                + " charging=\(resolved.isCharging) volt=\(resolved.voltage) amp=\(resolved.instantAmperage)"
+            )
+            lastExternalConnected = resolved.externalConnected
+        }
+
+        snapshot = resolved
+        percent = resolved.percent
+        enforceChargeLimit()
+    }
+
+    /// 端测量失效后，最多沿用上一帧功率的时长。
+    /// 覆盖系统遥测约 60 秒才发布一次的空窗，同时避免唤醒后拿几小时前的旧值。
+    private static let staleReuseWindow: TimeInterval = 300
+    private var lastExternalConnected: Bool?
+
+    /// 面板打开瞬间的完整采样，额外读取充电上限。
+    public func refreshAll() {
+        refreshPower()
+        chargeLimitSupported = ChargeLimitController.shared.isSupported
+        if let limit = ChargeLimitController.shared.currentLimit() {
+            chargeLimit = limit
+        }
+        reassertSavedLimitIfNeeded()
+    }
+
+    /// 启动后第一次读取时，如果系统里的上限和用户上次设定不一致（例如被 macOS 重置、
+    /// 或「充满一次」的临时覆盖），主动把用户的上限写回去。只在启动后做一次，避免和
+    /// 系统的临时行为互相打架。
+    private func reassertSavedLimitIfNeeded() {
+        guard !didReassertLimit else { return }
+        didReassertLimit = true
+        guard chargeLimitSupported,
+              let saved = UserDefaults.standard.object(forKey: Self.limitDefaultsKey) as? Int,
+              saved >= 80, saved <= 100,
+              saved != chargeLimit else { return }
+        switch ChargeLimitController.shared.apply(limit: saved) {
+        case .applied(let value), .clamped(let value):
+            chargeLimit = value
+        case .unsupported, .failed:
+            break
+        }
+    }
+
+    /// 面板收起时只刷新电量，不做任何功耗相关采样。
+    public func refreshPercent() {
+        if let value = BatteryReader.readPercent() {
+            percent = value
+            enforceChargeLimit()
+        }
+    }
+
+    // MARK: - 充电上限的自动维持
+
+    /// 是否已到上限、且充电确实已经停下（未接电源、或系统仍在收尾充电时都不算）。
+    public var isChargePaused: Bool {
+        chargeLimitSupported
+            && snapshot?.externalConnected == true
+            && percent >= chargeLimit
+            && snapshot?.effectiveCharging != true
+    }
+
+    /// 「到上限自动停、回落自动充」的当前状态文案。
+    public var chargeGuardText: String {
+        guard chargeLimitSupported else { return "本机不支持充电上限控制" }
+        guard snapshot?.externalConnected == true else {
+            return "未接电源，接上后充至 \(chargeLimit)% 自动停止"
+        }
+        if percent >= chargeLimit {
+            // 到上限后系统可能还有一段「收尾充电」，此时不能写成已停止。
+            return snapshot?.effectiveCharging == true
+                ? "已达上限 \(chargeLimit)%（当前 \(percent)%），系统正在收尾充电"
+                : "已达上限 \(chargeLimit)%（当前 \(percent)%），充电已停止；回落后自动恢复"
+        }
+        if snapshot?.effectiveCharging == true {
+            return "充电中，到达 \(chargeLimit)% 后自动停止"
+        }
+        return "低于上限 \(chargeLimit)%，回充至上限后自动停止"
+    }
+
+    /// 维持充电上限：系统里的上限若被重置（例如「充满一次」校准或别的设置改动），
+    /// 就把它写回用户设定的值。充电的启停由系统按该上限执行：到上限停止，回落后恢复。
+    private func enforceChargeLimit() {
+        guard didReassertLimit, chargeLimitSupported else { return }
+        guard Date().timeIntervalSince(lastLimitEnforce) > 60 else { return }
+        lastLimitEnforce = Date()
+        guard let systemLimit = ChargeLimitController.shared.currentLimit(),
+              systemLimit != chargeLimit else { return }
+        switch ChargeLimitController.shared.apply(limit: chargeLimit) {
+        case .applied, .clamped:
+            PowerDiagnostics.log("CHARGELIMIT 重新写回 \(chargeLimit)%（系统值 \(systemLimit)%）")
+        case .unsupported:
+            PowerDiagnostics.log("CHARGELIMIT 写回失败：本机不支持")
+        case .failed(let message):
+            PowerDiagnostics.log("CHARGELIMIT 写回失败：\(message)")
+        }
+    }
+
+    /// 仅供 BatteryPreview 预览工具注入假数据，App 本身不会调用。
+    public func applyPreviewSnapshot(_ value: BatterySnapshot) {
+        snapshot = value
+        percent = value.percent
+    }
+
+    public func setChargeLimit(_ requested: Int) {
+        switch ChargeLimitController.shared.apply(limit: requested) {
+        case .applied(let value):
+            chargeLimit = value
+            chargeLimitMessage = nil
+            UserDefaults.standard.set(value, forKey: Self.limitDefaultsKey)
+        case .clamped(let value):
+            chargeLimit = value
+            chargeLimitMessage = "macOS 只接受 80~100%，已按 \(value)% 应用"
+            UserDefaults.standard.set(value, forKey: Self.limitDefaultsKey)
+        case .unsupported:
+            chargeLimitMessage = "当前系统不支持设置充电上限"
+        case .failed(let message):
+            chargeLimitMessage = "设置失败：\(message)"
+        }
+    }
+}
