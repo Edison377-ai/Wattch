@@ -188,7 +188,74 @@ public struct BatterySnapshot {
             adapterWatts: adapterWatts,
             adapterDescription: adapterDescription,
             minutesToEmpty: minutesToEmpty,
-            minutesToFull: minutesToFull
+            minutesToFull: minutesToFull,
+            batteryTemperatureCelsius: batteryTemperatureCelsius
+        )
+    }
+
+    /// 生成只用于展示的快照：把电源遥测字段换成 SMC 端测量值。
+    ///
+    /// 原始快照里的 `IsCharging` / `ExternalConnected` / 百分比保持不变，所以充电状态、
+    /// 上限维持、菜单栏颜色这些判断完全不受平滑影响。这里只重写页面上的瓦数与流向条：
+    /// - 电池功率直接取 SMC 平滑净功率；
+    /// - 系统功耗优先用传入的 SMC `PSTR` 整机功耗，读不到时才按
+    ///   「充电器输入 − 电池端功率」推导，未接电源时就是电池输出；
+    /// - 充电器输入优先用 SMC `PDTR`，缺失时才退回旧遥测 / PD 实测。
+    public func displaySnapshot(
+        terminalMilliwatts: Int,
+        systemLoadMilliwatts: Int? = nil,
+        chargerInputMilliwatts: Int? = nil,
+        batteryNetMilliwatts: Int? = nil
+    ) -> BatterySnapshot {
+        let fallbackAdapterWatts = Double(max(0, adapterInputMilliwatts)) / 1_000.0
+        let telemetryInputWatts = Double(max(0, systemPowerInMilliwatts)) / 1_000.0
+        let chargerWatts: Double
+        if let chargerInputMilliwatts {
+            chargerWatts = externalConnected
+                ? Double(max(0, chargerInputMilliwatts)) / 1_000.0
+                : 0
+        } else {
+            chargerWatts = externalConnected
+                ? (fallbackAdapterWatts > 0.05 ? fallbackAdapterWatts : telemetryInputWatts)
+                : 0
+        }
+
+        let netWatts = batteryNetMilliwatts.map { Double($0) / 1_000.0 }
+            ?? Double(terminalMilliwatts) / 1_000.0
+
+        // 充电器输入有效时，电池端充电功率不可能超过它；异常读数夹到输入值。
+        // 输入读数为 0 时不能反过来把真实的电池充电功率抹掉。
+        let boundedTerminalWatts = externalConnected && netWatts > 0 && chargerWatts > 0.05
+            ? min(netWatts, chargerWatts)
+            : netWatts
+        let boundedMilliwatts = Int((boundedTerminalWatts * 1_000.0).rounded())
+        let displayAmperage = Int(
+            (boundedTerminalWatts * 1_000_000.0 / Double(max(1, voltage))).rounded()
+        )
+        let derivedLoadWatts = max(0, chargerWatts - boundedTerminalWatts)
+        // SMC 的 PSTR 是整机功耗，优先于由充放电拆分推导出的负载；读不到时自动退回推导值。
+        let finalLoadMilliwatts = systemLoadMilliwatts.map { max(0, $0) }
+            ?? Int((derivedLoadWatts * 1_000.0).rounded())
+
+        return BatterySnapshot(
+            percent: percent,
+            cycleCount: cycleCount,
+            designCapacity: designCapacity,
+            fullChargeCapacity: fullChargeCapacity,
+            remainingCapacity: remainingCapacity,
+            voltage: voltage,
+            instantAmperage: displayAmperage,
+            isCharging: isCharging,
+            externalConnected: externalConnected,
+            systemLoadMilliwatts: finalLoadMilliwatts,
+            systemPowerInMilliwatts: externalConnected ? Int((chargerWatts * 1_000.0).rounded()) : 0,
+            batteryTelemetryMilliwatts: boundedMilliwatts,
+            adapterInputMilliwatts: Int((chargerWatts * 1_000.0).rounded()),
+            adapterWatts: adapterWatts,
+            adapterDescription: adapterDescription,
+            minutesToEmpty: minutesToEmpty,
+            minutesToFull: minutesToFull,
+            batteryTemperatureCelsius: batteryTemperatureCelsius
         )
     }
 

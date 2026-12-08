@@ -6,6 +6,27 @@ import SwiftUI
 
 
 
+// `--store-trace`：不弹窗，直接走 App 的 PowerStore 采样链路，验证真实刷新节奏。
+if CommandLine.arguments.contains("--store-trace") {
+    Task { @MainActor in
+        let store = PowerStore()
+        for index in 0..<12 {
+            store.refreshPower()
+            let display = store.displaySnapshot
+            print(String(
+                format: "%02d 系统=%5.1fW 充电器=%5.1fW 电池=%5.1fW",
+                index,
+                display?.systemPowerWatts ?? -1,
+                display?.chargerTotalWatts ?? -1,
+                display?.batteryDischargingWatts ?? display?.batteryChargingWatts ?? -1
+            ))
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        exit(0)
+    }
+    RunLoop.main.run()
+}
+
 /// 离屏 ImageRenderer 无法合成液态玻璃（macOS 26+），因此改用真实窗口渲染并截图。
 /// 用法：直接运行，等待约 1.5 秒后自动截图到 /tmp/batterypower_preview.png 并退出。
 final class PreviewDelegate: NSObject, NSApplicationDelegate {

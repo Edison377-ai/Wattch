@@ -9,7 +9,7 @@ enum PowerDiagnostics {
     private static let logPath = "/tmp/batterypower_app.log"
     private static let maxBytes = 512 * 1024
 
-    /// 统一在后台串行队列写入：面板展开时每 0.5 秒采样一次，文件 IO 不能占用主线程。
+    /// 统一在后台串行队列写入：面板展开时每 1 秒采样一次，文件 IO 不能占用主线程。
     private static let queue = DispatchQueue(
         label: "local.workbuddy.BatteryPower.diagnostics",
         qos: .utility
@@ -28,12 +28,16 @@ enum PowerDiagnostics {
             guard let data = line.data(using: .utf8) else { return }
 
             let manager = FileManager.default
-            if let attrs = try? manager.attributesOfItem(atPath: logPath),
-               let size = attrs[.size] as? Int, size > maxBytes {
-                try? manager.removeItem(atPath: logPath)
+            if let attrs = try? manager.attributesOfItem(atPath: logPath) {
+                // /tmp 下的同名软链接可能把日志写到别处；只接受普通文件。
+                if let type = attrs[.type] as? FileAttributeType, type != .typeRegular { return }
+                if let size = attrs[.size] as? Int, size > maxBytes {
+                    try? manager.removeItem(atPath: logPath)
+                }
             }
             if !manager.fileExists(atPath: logPath) {
                 manager.createFile(atPath: logPath, contents: data)
+                try? manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: logPath)
                 return
             }
             guard let handle = FileHandle(forWritingAtPath: logPath) else { return }

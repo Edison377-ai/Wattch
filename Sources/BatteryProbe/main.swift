@@ -18,6 +18,19 @@ if let index = CommandLine.arguments.firstIndex(of: "--mcl"),
     exit(0)
 }
 
+// `--smc-trace`：验证 AppleSMC 的 PSTR 读取频率与数值。
+if CommandLine.arguments.contains("--smc-trace") {
+    let reader = SMCSystemPowerReader()
+    for index in 0..<12 {
+        let system = reader.readSystemPowerWatts().map { String(format: "%.2f", $0) } ?? "--"
+        let adapter = reader.readAdapterInputWatts().map { String(format: "%.2f", $0) } ?? "--"
+        let battery = reader.readBatteryDischargeWatts().map { String(format: "%.2f", $0) } ?? "--"
+        print("\(String(format: "%02d", index)) PSTR=\(system)W PDTR=\(adapter)W PPBR=\(battery)W")
+        Thread.sleep(forTimeInterval: 1.0)
+    }
+    exit(0)
+}
+
 // `--verify`：用构造数据验证各种异常遥测下的功率推导，不读真实硬件。
 if CommandLine.arguments.contains("--verify") {
     func make(
@@ -83,6 +96,89 @@ if CommandLine.arguments.contains("--verify") {
             fixed.batteryDischargingWatts, fixed.chargerTotalWatts,
             fixed.batteryChargingWatts, fixed.systemPowerWatts
         ))
+    }
+    exit(0)
+}
+
+// `--smooth-verify`：固定时间步验证 SMC 平滑器的渐变、方向翻转与异常值边界。
+if CommandLine.arguments.contains("--smooth-verify") {
+    func make(ext: Bool, volt: Int, amp: Int, adapter: Int) -> BatterySnapshot {
+        BatterySnapshot(
+            percent: 60, cycleCount: 100, designCapacity: 8694, fullChargeCapacity: 7868,
+            remainingCapacity: 4700, voltage: volt, instantAmperage: amp,
+            isCharging: false, externalConnected: ext,
+            systemLoadMilliwatts: 0, systemPowerInMilliwatts: 0,
+            batteryTelemetryMilliwatts: 0, adapterInputMilliwatts: adapter,
+            adapterWatts: 0, adapterDescription: nil, minutesToEmpty: 200, minutesToFull: 65535
+        )
+    }
+
+    let smoother = SMCPowerSmoother()
+    var now = Date(timeIntervalSinceReferenceDate: 0)
+    let discharging = make(ext: false, volt: 12_000, amp: -2_000, adapter: 0)
+
+    print("--- 首帧吸附到 -24.0 W ---")
+    let first = smoother.displaySnapshot(from: discharging, now: now)
+    print(String(
+        format: "t=%4.1fs 系统=%6.2fW 电池输出=%6.2fW 端=%+6.2fW",
+        now.timeIntervalSinceReferenceDate,
+        first.systemPowerWatts, first.batteryDischargingWatts, first.batteryTerminalWatts
+    ))
+    now = now.addingTimeInterval(1.0)
+
+    print("\n--- 同向负载突变：-24 W → -36 W（1 秒刷新，1 秒时间常数）---")
+    let heavier = make(ext: false, volt: 12_000, amp: -3_000, adapter: 0)
+    for _ in 0..<4 {
+        let out = smoother.displaySnapshot(from: heavier, now: now)
+        print(String(
+            format: "t=%4.1fs 系统=%6.2fW 电池输出=%6.2fW 端=%+6.2fW",
+            now.timeIntervalSinceReferenceDate,
+            out.systemPowerWatts, out.batteryDischargingWatts, out.batteryTerminalWatts
+        ))
+        now = now.addingTimeInterval(1.0)
+    }
+
+    print("\n--- 插上电源，方向翻转到 +48.0 W（快速收敛）---")
+    let charging = make(ext: true, volt: 12_000, amp: 4_000, adapter: 84_000)
+    for _ in 0..<3 {
+        let out = smoother.displaySnapshot(from: charging, now: now)
+        print(String(
+            format: "t=%4.1fs 系统=%6.2fW 充入电池=%6.2fW 充电器=%6.2fW",
+            now.timeIntervalSinceReferenceDate,
+            out.systemPowerWatts, out.batteryChargingWatts, out.chargerTotalWatts
+        ))
+        now = now.addingTimeInterval(1.0)
+    }
+
+    print("\n--- 异常读数边界 ---")
+    let corrupted = make(ext: false, volt: 12_000, amp: Int.max, adapter: 0)
+    let bounded = smoother.displaySnapshot(from: corrupted, now: now)
+    print(String(
+        format: "AMP=Int.max -> 端=%6.2fW 系统=%6.2fW（上限 500 W）",
+        bounded.batteryTerminalWatts, bounded.systemPowerWatts
+    ))
+
+    // 已接电源但 PD 输入暂未读出时，不能把真实的电池充电功率夹成 0。
+    smoother.reset()
+    let noAdapterReading = smoother.displaySnapshot(
+        from: make(ext: true, volt: 12_000, amp: 4_000, adapter: 0),
+        now: now
+    )
+    print(String(
+        format: "充电器读数缺失 -> 充入电池=%6.2fW（保留 SMC 实测）",
+        noAdapterReading.batteryChargingWatts
+    ))
+
+    print("\n--- SMC PSTR 整机功耗 20 W → 40 W 的 1 秒渐变 ---")
+    smoother.reset()
+    for target in [20.0, 30.0, 40.0, 40.0, 40.0] {
+        let out = smoother.displaySnapshot(
+            from: make(ext: false, volt: 12_000, amp: -2_000, adapter: 0),
+            now: now,
+            systemPowerWatts: target
+        )
+        print(String(format: "目标=%5.1fW -> 系统=%6.2fW", target, out.systemPowerWatts))
+        now = now.addingTimeInterval(1.0)
     }
     exit(0)
 }

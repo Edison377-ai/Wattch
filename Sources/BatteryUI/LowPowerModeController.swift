@@ -180,16 +180,29 @@ public final class LowPowerModeController: ObservableObject {
 
     // MARK: - 授权脚本
 
+    /// 把任意字符串安全地嵌入 shell 单引号：内部的 `'` 拆成 `'\''`。
+    private static func shellQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
     private static func installScript(target: Bool) -> String {
-        """
+        // 路径与用户名统一做单引号转义，避免特殊字符在管理员脚本里被当成 shell 语法。
+        let user = shellQuote(NSUserName())
+        let value = target ? "1" : "0"
+        let sudoers = shellQuote(sudoersPath)
+        let control = shellQuote(controlFile)
+        let plistPath = shellQuote(daemonPlist)
+        let label = shellQuote(daemonLabel)
+
+        return """
         #!/bin/sh
         # 由 BatteryPower 生成：安装「低电量模式」免密通道，并立即应用一次。
-        USER_NAME='\(NSUserName())'
-        TARGET='\(target ? 1 : 0)'
-        SUDOERS_PATH='\(sudoersPath)'
-        CTL='\(controlFile)'
-        PLIST='\(daemonPlist)'
-        LABEL='\(daemonLabel)'
+        USER_NAME=\(user)
+        TARGET='\(value)'
+        SUDOERS_PATH=\(sudoers)
+        CTL=\(control)
+        PLIST=\(plistPath)
+        LABEL=\(label)
         RULE="$USER_NAME ALL=(root) NOPASSWD: /usr/bin/pmset -a lowpowermode 0, /usr/bin/pmset -a lowpowermode 1"
 
         # ---- 方案 A：sudoers 白名单（只放开这两条命令） ----

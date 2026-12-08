@@ -77,6 +77,7 @@ public struct ContentView: View {
     @ObservedObject var lowPower = LowPowerModeController.shared
     @ObservedObject var cleanup = HelperCleanup.shared
     @ObservedObject var launchAtLogin = LaunchAtLogin.shared
+    @ObservedObject var panelVisibility = PanelVisibility.shared
     @State private var limitDraft: Double = 100
     @State private var showingSettings: Bool
 
@@ -87,6 +88,8 @@ public struct ContentView: View {
     }
 
     private var snapshot: BatterySnapshot? { store.snapshot }
+    /// 功率数字与流向条走平滑后的展示快照；状态文案、电量、温度仍走原始快照。
+    private var displayed: BatterySnapshot? { store.displaySnapshot ?? store.snapshot }
 
     public var body: some View {
         GlassPanel {
@@ -207,7 +210,7 @@ public struct ContentView: View {
     private var powerCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
-                PulsingDot(color: PowerPalette.mint)
+                PulsingDot(color: PowerPalette.mint, isActive: panelVisibility.isVisible)
                 Text("系统功耗")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -221,8 +224,9 @@ public struct ContentView: View {
             }
 
             HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(snapshot.map { String(format: "%.1f", $0.systemPowerWatts) } ?? "--")
+                Text(displayed.map { String(format: "%.1f", $0.systemPowerWatts) } ?? "--")
                     .font(.system(size: 40, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
                     .foregroundStyle(
                         LinearGradient(
                             colors: [PowerPalette.mint, PowerPalette.violet],
@@ -236,7 +240,7 @@ public struct ContentView: View {
 
                 Spacer()
 
-                if snapshot != nil {
+                if displayed != nil {
                     Text(dominantSourceText)
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(dominantSourceColor)
@@ -246,14 +250,15 @@ public struct ContentView: View {
                 }
             }
 
-            if snapshot != nil {
+            if displayed != nil {
                 PowerFlowView(
-                    chargerTotalWatts: snapshot?.chargerTotalWatts ?? 0,
-                    chargerSystemWatts: snapshot?.chargerSystemWatts ?? 0,
-                    batteryChargingWatts: snapshot?.batteryChargingWatts ?? 0,
-                    batteryDischargingWatts: snapshot?.batteryDischargingWatts ?? 0,
-                    systemPowerWatts: snapshot?.systemPowerWatts ?? 0,
-                    externalConnected: snapshot?.externalConnected ?? false
+                    chargerTotalWatts: displayed?.chargerTotalWatts ?? 0,
+                    chargerSystemWatts: displayed?.chargerSystemWatts ?? 0,
+                    batteryChargingWatts: displayed?.batteryChargingWatts ?? 0,
+                    batteryDischargingWatts: displayed?.batteryDischargingWatts ?? 0,
+                    systemPowerWatts: displayed?.systemPowerWatts ?? 0,
+                    externalConnected: displayed?.externalConnected ?? false,
+                    animationsActive: panelVisibility.isVisible
                 )
             }
         }
@@ -262,15 +267,15 @@ public struct ContentView: View {
     }
 
     private var dominantSourceText: String {
-        let battery = snapshot?.batteryShare ?? 0
-        let charger = snapshot?.chargerShare ?? 0
+        let battery = displayed?.batteryShare ?? 0
+        let charger = displayed?.chargerShare ?? 0
         guard battery + charger > 0.01 else { return "暂无负载" }
         return battery >= charger ? "电池为主" : "充电器为主"
     }
 
     private var dominantSourceColor: Color {
-        let battery = snapshot?.batteryShare ?? 0
-        let charger = snapshot?.chargerShare ?? 0
+        let battery = displayed?.batteryShare ?? 0
+        let charger = displayed?.chargerShare ?? 0
         guard battery + charger > 0.01 else { return .secondary }
         return battery >= charger ? PowerPalette.mint : PowerPalette.violet
     }
@@ -296,11 +301,14 @@ public struct ContentView: View {
             HStack {
                 Text("80%").font(.caption2).foregroundStyle(.secondary)
                 Spacer()
+                Text("90%").font(.caption2).foregroundStyle(.secondary)
+                Spacer()
                 Text("100%").font(.caption2).foregroundStyle(.secondary)
             }
 
             HStack(spacing: 8) {
                 presetButton(title: "80%", value: 80)
+                presetButton(title: "90%", value: 90)
                 presetButton(title: "100%", value: 100)
                 Spacer()
             }
@@ -616,6 +624,7 @@ private struct PowerFlowView: View {
     let batteryDischargingWatts: Double
     let systemPowerWatts: Double
     let externalConnected: Bool
+    let animationsActive: Bool
 
     private var hasCharger: Bool { externalConnected && chargerTotalWatts > 0.05 }
     private var batteryAssists: Bool { batteryDischargingWatts > 0.05 }
@@ -643,7 +652,7 @@ private struct PowerFlowView: View {
                 }
             }
 
-            FlowChevrons()
+            FlowChevrons(isActive: animationsActive)
 
             VStack(alignment: .leading, spacing: 7) {
                 if chargerCoversSystem {
@@ -708,6 +717,7 @@ private struct PowerFlowView: View {
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(String(format: "%.1f", watts))
                     .font(.system(size: 19, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
                     .foregroundStyle(.white)
                 Text("W")
                     .font(.caption)
@@ -759,6 +769,7 @@ private struct PowerFlowView: View {
                 Spacer(minLength: 4)
                 Text(String(format: "%.1f W", watts))
                     .font(.caption2.weight(.semibold))
+                    .monospacedDigit()
                     .foregroundStyle(.primary)
                     .lineLimit(1)
             }
@@ -773,21 +784,28 @@ private struct PowerFlowView: View {
                 }
             }
             .frame(height: 5)
-            .animation(.easeInOut(duration: 0.25), value: clamped)
+            .animation(.easeInOut(duration: 0.85), value: clamped)
         }
     }
 }
 
 /// 中间的「流向」指示：三重箭头由左向右依次点亮，直观表达功率从来源流向去向。
 private struct FlowChevrons: View {
+    let isActive: Bool
+    @Environment(\.controlActiveState) private var controlActiveState
+
     var body: some View {
-        // 30fps 足够表现「流动 / 呼吸」这类装饰动画，比默认跟随屏幕刷新省一半以上的绘制。
-        TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
+        // 箭头一个周期约 3.3 秒，12fps 已经足够顺滑；比 30fps 少 60% 的唤醒。
+        TimelineView(.animation(
+            minimumInterval: 1.0 / 12,
+            paused: !isActive || controlActiveState == .inactive
+        )) { timeline in
             let t = timeline.date.timeIntervalSinceReferenceDate
             HStack(spacing: 1) {
                 ForEach(0..<3, id: \.self) { index in
                     // 每个箭头错开 1/3 周期，形成向右流动的波。
-                    let phase = (t * 1.1 - Double(index) / 3.0)
+                    // 0.3 表示约 3.3 秒一个完整周期，进一步降低闪烁感。
+                    let phase = (t * 0.3 - Double(index) / 3.0)
                         .truncatingRemainder(dividingBy: 1.0)
                     let wave = max(0, 1 - abs(phase - 0.5) * 3.2)
                     Image(systemName: "chevron.right")
@@ -811,10 +829,15 @@ private struct FlowChevrons: View {
 
 private struct PulsingDot: View {
     let color: Color
+    let isActive: Bool
+    @Environment(\.controlActiveState) private var controlActiveState
 
     var body: some View {
-        // 30fps 足够表现「流动 / 呼吸」这类装饰动画，比默认跟随屏幕刷新省一半以上的绘制。
-        TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
+        // 呼吸动画变化很慢，12fps 足够；窗口不活跃时暂停，避免后台空转。
+        TimelineView(.animation(
+            minimumInterval: 1.0 / 12,
+            paused: !isActive || controlActiveState == .inactive
+        )) { timeline in
             let t = timeline.date.timeIntervalSinceReferenceDate
             let wave = CGFloat(sin(t * 3.2))
             Circle()
@@ -838,26 +861,49 @@ private struct LimitSlider: View {
 
     private let minimum = 80.0
     private let maximum = 100.0
+    private let ticks = [80, 85, 90, 95, 100]
+    private let knobSize: CGFloat = 16
+    private let trackHeight: CGFloat = 6
 
     var body: some View {
         GeometryReader { geo in
             let width = geo.size.width
             let fraction = min(max((value - minimum) / (maximum - minimum), 0), 1)
+            let trackOffset = (knobSize - trackHeight) / 2
 
-            ZStack(alignment: .leading) {
+            ZStack(alignment: .topLeading) {
                 Capsule()
                     .fill(Color.secondary.opacity(0.12))
+                    .frame(width: width, height: trackHeight)
+                    .offset(y: trackOffset)
+
                 Capsule()
                     .fill(PowerPalette.mint.opacity(0.22))
-                    .frame(width: width * fraction)
+                    .frame(width: width * fraction, height: trackHeight)
+                    .offset(y: trackOffset)
+
+                // 刻度：每 5% 一格；接近当前值的刻度用薄荷色强调。
+                ForEach(ticks, id: \.self) { tick in
+                    let tickFraction = CGFloat(tick - 80) / 20
+                    let active = abs(value - Double(tick)) < 0.5
+                    Rectangle()
+                        .fill(active ? PowerPalette.mint : Color.secondary.opacity(0.32))
+                        .frame(width: 1, height: active ? 5 : 4)
+                        .offset(
+                            x: width * tickFraction - 0.5,
+                            y: knobSize + 3
+                        )
+                }
+                .allowsHitTesting(false)
+
                 Circle()
                     .fill(Color.white)
                     .overlay(
                         Circle().stroke(PowerPalette.mint, lineWidth: 2)
                     )
                     .shadow(radius: 2, y: 1)
-                    .frame(width: 16, height: 16)
-                    .offset(x: width * fraction - 8)
+                    .frame(width: knobSize, height: knobSize)
+                    .offset(x: width * fraction - knobSize / 2)
             }
             .contentShape(Rectangle())
             .gesture(
@@ -870,7 +916,7 @@ private struct LimitSlider: View {
                     .onEnded { _ in onCommit(value) }
             )
         }
-        .frame(height: 16)
+        .frame(height: 24)
     }
 }
 

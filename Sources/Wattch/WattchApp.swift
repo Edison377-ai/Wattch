@@ -40,6 +40,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 右键菜单里需要回写勾选状态的项（风格变了 / Dock 开关变了之后菜单不会自动刷新）。
     private var dockMenuItem: NSMenuItem?
     private var styleMenuItems: [MenuBarStyle: NSMenuItem] = [:]
+    /// 面板展开时的功率刷新间隔。PSTR 源头约 1 秒更新一次，与它对齐即可。
+    private static let powerRefreshInterval: TimeInterval = 1.0
     private var percentTimer: Timer?
     private var powerTimer: Timer?
     /// 插拔电源后的短时补采定时器。
@@ -195,11 +197,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showPopover() {
         guard let popover, let button = statusItem?.button else { return }
+        PanelVisibility.shared.setVisible(true)
         NSApp.activate(ignoringOtherApps: true)
         store.refreshAll()
         LowPowerModeController.shared.refreshState()
         updateMenuBar()
-        // 面板展开期间由 0.5 秒定时器负责采样，5 秒定时器可以停掉，避免重复读 IOKit。
+        // 面板展开期间由 1 秒定时器负责采样，5 秒定时器可以停掉，避免重复读 IOKit。
         stopPercentTimer()
         startPowerTimer()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -391,7 +394,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 插拔电源后的短时补采：系统的功率遥测要过几秒才稳定，
     /// 在随后约 2 秒内每 0.4 秒补采一次，让面板上的瓦数尽快收敛到真实值。
-    /// 面板展开时本来就有 0.5 秒的采样，无需重复。
+    /// 面板展开时本来就有 1 秒的采样，无需重复。
     private func schedulePowerSettlingBurst() {
         settlingTimer?.invalidate()
         settlingTicks = 0
@@ -431,7 +434,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func startPowerTimer() {
         stopPowerTimer()
-        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: Self.powerRefreshInterval, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.store.refreshPower()
                 self?.updateMenuBar()
@@ -451,6 +454,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 extension AppDelegate: NSPopoverDelegate {
     func popoverDidClose(_ notification: Notification) {
+        PanelVisibility.shared.setVisible(false)
         // 授权框异常退出时可能没收到「已消失」通知，这里兜底还原，否则面板从此不自动收起。
         if let original = pinnedPopoverBehavior {
             popover?.behavior = original
