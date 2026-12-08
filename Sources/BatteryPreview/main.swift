@@ -3,6 +3,9 @@ import BatteryCore
 import BatteryUI
 import SwiftUI
 
+
+
+
 /// 离屏 ImageRenderer 无法合成液态玻璃（macOS 26+），因此改用真实窗口渲染并截图。
 /// 用法：直接运行，等待约 1.5 秒后自动截图到 /tmp/batterypower_preview.png 并退出。
 final class PreviewDelegate: NSObject, NSApplicationDelegate {
@@ -21,14 +24,21 @@ final class PreviewDelegate: NSObject, NSApplicationDelegate {
             LowPowerModeController.shared.applyPreviewState(enabled: true)
         }
         let hosting = NSHostingController(rootView: ContentView(store: store, showSettings: showSettings))
+        // 窗口尺寸跟随内容：主页与设置页高度不同，固定窗口会在下方留出空白，
+        // 截出来的图也就不准了。
+        hosting.sizingOptions = .preferredContentSize
         let win = NSWindow(
-            contentRect: NSRect(x: 200, y: 200, width: 380, height: 700),
+            contentRect: NSRect(x: 200, y: 200, width: 330, height: 600),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
         )
         win.title = "wattch · 玻璃预览"
         win.contentViewController = hosting
+        win.layoutIfNeeded()
+        if hosting.preferredContentSize.height > 1 {
+            win.setContentSize(NSSize(width: 330, height: hosting.preferredContentSize.height))
+        }
         win.level = .floating
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -64,7 +74,8 @@ final class PreviewDelegate: NSObject, NSApplicationDelegate {
                 isCharging: false, externalConnected: true,
                 systemLoadMilliwatts: 45_000, systemPowerInMilliwatts: 30_000,
                 batteryTelemetryMilliwatts: -15_000, adapterInputMilliwatts: 30_000,
-                adapterWatts: 30, adapterDescription: "Preview", minutesToEmpty: 180, minutesToFull: 65535
+                adapterWatts: 30, adapterDescription: "Preview", minutesToEmpty: 180, minutesToFull: 65535,
+                batteryTemperatureCelsius: 33.6
             )
         default:
             // 纯电池供电：系统 22 W 全部来自电池。
@@ -74,7 +85,8 @@ final class PreviewDelegate: NSObject, NSApplicationDelegate {
                 isCharging: false, externalConnected: false,
                 systemLoadMilliwatts: 22_000, systemPowerInMilliwatts: 0,
                 batteryTelemetryMilliwatts: -22_000, adapterInputMilliwatts: 0,
-                adapterWatts: 0, adapterDescription: nil, minutesToEmpty: 210, minutesToFull: 65535
+                adapterWatts: 0, adapterDescription: nil, minutesToEmpty: 210, minutesToFull: 65535,
+                batteryTemperatureCelsius: 29.4
             )
         }
     }

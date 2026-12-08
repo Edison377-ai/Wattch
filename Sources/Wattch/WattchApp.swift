@@ -34,12 +34,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let store = PowerStore()
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
+    /// 观察宿主控制器的理想尺寸，让弹窗高度跟随内容（主页 ≈600、设置页更矮）。
+    private var contentSizeObservation: NSKeyValueObservation?
     private var statusMenu: NSMenu?
     /// 右键菜单里需要回写勾选状态的项（风格变了 / Dock 开关变了之后菜单不会自动刷新）。
     private var dockMenuItem: NSMenuItem?
     private var styleMenuItems: [MenuBarStyle: NSMenuItem] = [:]
     private var percentTimer: Timer?
     private var powerTimer: Timer?
+    /// 插拔电源后的短时补采定时器。
+    private var settlingTimer: Timer?
+    private var settlingTicks = 0
     private var powerSourceRunLoopSource: CFRunLoopSource?
     /// 管理员授权期间被替换的 popover 行为，用于事后恢复。
     private var pinnedPopoverBehavior: NSPopover.Behavior?
@@ -85,7 +90,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor in self?.updateMenuBar() }
         }
 
-        // 插拔充电器时先补一次采样，再重绘，颜色能立刻跟随充放电状态。
+        // 插拔充电器：先同步读 powerd 的电源类型（即时），图标立刻换色；
+        // 再做一次完整采样，并在随后两秒内补采几次，让功率数字尽快跟上。
         NotificationCenter.default.addObserver(
             forName: .batteryPowerPowerSourceDidChange,
             object: nil,
@@ -93,8 +99,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                self.store.refreshPowerSource()
+                self.updateMenuBar()
                 self.store.refreshPower()
                 self.updateMenuBar()
+                self.schedulePowerSettlingBurst()
             }
         }
         startPowerSourceMonitor()
@@ -147,12 +156,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.delegate = self
         popover = panel
 
+        // 弹窗尺寸跟着内容走：设置页只有三四张卡片，比主页矮一大截。
+        // 固定 600 高会让设置页下方留出一大片空白。让宿主控制器按 SwiftUI 内容
+        // 算出理想尺寸（主页/设置页各算各的），再同步给弹窗，切换时自然收放。
+        hosting.sizingOptions = .preferredContentSize
+        contentSizeObservation = hosting.observe(\.preferredContentSize, options: [.new]) { [weak self] _, change in
+            guard let size = change.newValue, size.width > 1, size.height > 1 else { return }
+            Task { @MainActor in self?.applyContentSize(size) }
+        }
+
         startPercentTimer()
+    }
+
+    /// 把内容理想尺寸同步给弹窗；宽度固定 330（内容里已定死），只跟随高度变化。
+    /// 变化小于半个点时不设置，避免与 SwiftUI 的布局形成来回抖动。
+    private func applyContentSize(_ size: NSSize) {
+        guard let popover else { return }
+        let target = NSSize(width: 330, height: size.height.rounded(.up))
+        guard abs(popover.contentSize.height - target.height) > 0.5 else { return }
+        popover.contentSize = target
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         stopPercentTimer()
         stopPowerTimer()
+        settlingTimer?.invalidate()
+        settlingTimer = nil
     }
 
     // 点击 Dock 图标时重新打开面板。
@@ -224,11 +253,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func updateMenuBar() {
         guard let button = statusItem?.button else { return }
         let charging = store.snapshot?.effectiveCharging == true
-        // 优先级：充电（绿）> 低电量模式（黄）> 常规（跟随菜单栏前景色）。
+        // 颜色只看「适配器接没接上」（powerd 的即时状态），不看是否正在充电：
+        // 插上充电器后要等 SMC 开始灌电流，`IsCharging` 才会翻转，那有几秒空窗。
         let tint = MenuBarTint.resolve(
-            charging: charging,
+            onPower: store.isOnACPower,
             lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled
         )
+        let suffix = tint.accessibilitySuffix(charging: charging)
         let percent = store.percent
         let style = MenuBarPreferences.shared.style
 
@@ -247,7 +278,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.image = MenuBarIconFactory.symbolImage(
                 named: batterySymbol,
                 tint: tint,
-                accessibility: "电池电量 \(percent)%\(tint.accessibilitySuffix)"
+                accessibility: "电池电量 \(percent)%\(suffix)"
             )
             button.imagePosition = .imageLeft
         case .numberOnly:
@@ -356,6 +387,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         powerSourceRunLoopSource = source
+    }
+
+    /// 插拔电源后的短时补采：系统的功率遥测要过几秒才稳定，
+    /// 在随后约 2 秒内每 0.4 秒补采一次，让面板上的瓦数尽快收敛到真实值。
+    /// 面板展开时本来就有 0.5 秒的采样，无需重复。
+    private func schedulePowerSettlingBurst() {
+        settlingTimer?.invalidate()
+        settlingTicks = 0
+        guard popover?.isShown != true else { return }
+        let timer = Timer(timeInterval: 0.4, repeats: true) { [weak self] timer in
+            Task { @MainActor in
+                guard let self else { timer.invalidate(); return }
+                self.settlingTicks += 1
+                self.store.refreshPower()
+                self.updateMenuBar()
+                if self.settlingTicks >= 5 {
+                    timer.invalidate()
+                    self.settlingTimer = nil
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        settlingTimer = timer
     }
 
     private func startPercentTimer() {

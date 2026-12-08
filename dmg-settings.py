@@ -1,10 +1,11 @@
 # dmgbuild 配置：生成「拖入应用程序」式安装镜像
-# 用法：python3 -m dmgbuild -s dmg-settings.py "Wattch 1.0" Wattch-1.0.dmg
+# 通常直接用 ./make-dmg.sh（会读 Info.plist 的版本号并自动传 volume_name）；
+# 手动调用形如：python3 -m dmgbuild -s dmg-settings.py -D volume_name="Wattch <版本>" Wattch-<版本>.dmg
 
 appname = "Wattch"
 app = "Wattch.app"
 
-volume_name = "Wattch 1.0"
+# 卷名不在这里写死：沿用命令行第一个参数（make-dmg.sh 传入 "Wattch <版本>"）
 format = "UDZO"
 
 files = [app]

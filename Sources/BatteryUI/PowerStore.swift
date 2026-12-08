@@ -10,6 +10,13 @@ public final class PowerStore: ObservableObject {
     @Published public private(set) var chargeLimitSupported: Bool = false
     @Published public private(set) var chargeLimitMessage: String?
 
+    /// 是否接着电源适配器。
+    ///
+    /// 走 powerd 的提供电源类型这条快路径：插上适配器即刻为 true，不等 `IsCharging`
+    /// 翻转（那要等 SMC 开始灌电流，常有几秒延迟），也不等慢吞吞的功率遥测。
+    /// 菜单栏图标颜色只看这个值，所以插上就绿、拔掉就恢复。
+    public private(set) var isOnACPower: Bool = false
+
     /// 最近一帧「端测量有效」的快照，用于拔插电源瞬间的功率兜底。
     private var lastGoodPower: BatterySnapshot?
     private var lastGoodPowerAt: Date = .distantPast
@@ -23,6 +30,17 @@ public final class PowerStore: ObservableObject {
     public init() {
         percent = BatteryReader.readPercent() ?? 0
         refreshAll()
+    }
+
+    /// 只刷新电源接入状态，开销极小。
+    ///
+    /// 插拔充电器时由电源状态回调第一时间调用，配合 `updateMenuBar()` 让图标立刻变色。
+    public func refreshPowerSource() {
+        if let onAC = PowerSourceProbe.isOnAC() {
+            isOnACPower = onAC
+        } else if let snapshot {
+            isOnACPower = snapshot.externalConnected
+        }
     }
 
     /// 面板打开时的高频采样：功耗与容量。
@@ -70,6 +88,7 @@ public final class PowerStore: ObservableObject {
 
         snapshot = resolved
         percent = resolved.percent
+        refreshPowerSource()
         enforceChargeLimit()
     }
 
@@ -112,6 +131,9 @@ public final class PowerStore: ObservableObject {
             percent = value
             enforceChargeLimit()
         }
+        // 面板收起时只有这条 5 秒的心跳；顺带对齐电源状态，万一漏掉了插拔回调，
+        // 图标最多晚 5 秒自我纠正，不会一直停在错误颜色。
+        refreshPowerSource()
     }
 
     // MARK: - 充电上限的自动维持

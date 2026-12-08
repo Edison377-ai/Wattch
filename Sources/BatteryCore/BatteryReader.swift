@@ -20,6 +20,8 @@ public struct BatterySnapshot {
     public let adapterDescription: String?
     public let minutesToEmpty: Int
     public let minutesToFull: Int
+    /// 电池温度（℃）。读不到时为 nil，界面显示占位符而不是假的 0℃。
+    public let batteryTemperatureCelsius: Double?
 
     public init(
         percent: Int,
@@ -38,7 +40,8 @@ public struct BatterySnapshot {
         adapterWatts: Int,
         adapterDescription: String?,
         minutesToEmpty: Int,
-        minutesToFull: Int
+        minutesToFull: Int,
+        batteryTemperatureCelsius: Double? = nil
     ) {
         self.percent = percent
         self.cycleCount = cycleCount
@@ -57,6 +60,7 @@ public struct BatterySnapshot {
         self.adapterDescription = adapterDescription
         self.minutesToEmpty = minutesToEmpty
         self.minutesToFull = minutesToFull
+        self.batteryTemperatureCelsius = batteryTemperatureCelsius
     }
 
     /// 电池端实测功率 = 电压(mV) × 电流(mA) / 1e6，单位 W。
@@ -345,8 +349,52 @@ public enum BatteryReader {
             adapterWatts: int("Watts", in: adapter),
             adapterDescription: adapter["Description"] as? String,
             minutesToEmpty: minutesToEmpty,
-            minutesToFull: minutesToFull
+            minutesToFull: minutesToFull,
+            batteryTemperatureCelsius: readPackTemperature()
         )
+    }
+
+    /// 读电池包温度（℃）。
+    ///
+    /// 温度不在 `AppleSmartBattery` 顶层，而在子节点 `AppleSmartBatteryPack` 的
+    /// `BatteryData` 字典里。单位随机型不同：Apple Silicon 是 0.01 ℃（实测
+    /// 2339 → 23.39 ℃），Intel 与部分老机型是 0.1 K。两种解释都试，取落在合理
+    /// 温区的那一个，避免把 23 ℃ 显示成 -39 ℃。
+    private static func readPackTemperature() -> Double? {
+        var raw: Int?
+
+        let pack = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBatteryPack"))
+        if pack != 0 {
+            defer { IOObjectRelease(pack) }
+            let data = IORegistryEntryCreateCFProperty(
+                pack, "BatteryData" as CFString, kCFAllocatorDefault, 0
+            )?.takeRetainedValue() as? [String: Any]
+            if let value = data?["Temperature"] as? NSNumber {
+                raw = value.intValue
+            }
+        }
+
+        // 少数机型把温度放在电池节点顶层。
+        if raw == nil {
+            let battery = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+            if battery != 0 {
+                defer { IOObjectRelease(battery) }
+                let value = IORegistryEntryCreateCFProperty(
+                    battery, "Temperature" as CFString, kCFAllocatorDefault, 0
+                )?.takeRetainedValue() as? NSNumber
+                raw = value?.intValue
+            }
+        }
+
+        guard let raw, raw > 0 else { return nil }
+
+        let celsius = Double(raw) / 100.0
+        if (-10...80).contains(celsius) { return celsius }
+
+        let fromTenthKelvin = Double(raw) / 10.0 - 273.15
+        if (-10...80).contains(fromTenthKelvin) { return fromTenthKelvin }
+
+        return nil
     }
 
     /// 只读取电量百分比，供菜单栏在面板收起时低频刷新，开销远低于完整采样。

@@ -12,6 +12,9 @@ private enum PowerPalette {
 // MARK: - 液态玻璃容器（macOS 26+，低版本降级为材质背景）
 
 /// 面板整体玻璃容器。
+///
+/// 圆角必须等于 `NSPopover` 自身内容区的圆角（实测 12pt）。早期用 20pt 时，
+/// 玻璃的弧比弹窗的弧更早收进去，四个角各露出一小片弹窗底色，形成「两层边」。
 private struct GlassPanel<Content: View>: View {
     let content: Content
 
@@ -23,12 +26,14 @@ private struct GlassPanel<Content: View>: View {
         if #available(macOS 26.0, *) {
             GlassEffectContainer(spacing: 12) {
                 content
-                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12))
             }
         } else {
             content
-                .background(RoundedRectangle(cornerRadius: 20).fill(.regularMaterial))
-                .overlay(RoundedRectangle(cornerRadius: 20).stroke(.separator, lineWidth: 1))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(RoundedRectangle(cornerRadius: 12).fill(.regularMaterial))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(.separator, lineWidth: 1))
         }
     }
 }
@@ -71,6 +76,7 @@ public struct ContentView: View {
     @ObservedObject var menuPrefs = MenuBarPreferences.shared
     @ObservedObject var lowPower = LowPowerModeController.shared
     @ObservedObject var cleanup = HelperCleanup.shared
+    @ObservedObject var launchAtLogin = LaunchAtLogin.shared
     @State private var limitDraft: Double = 100
     @State private var showingSettings: Bool
 
@@ -114,9 +120,6 @@ public struct ContentView: View {
             statsGrid
                 .padding(12)
                 .modifier(GlassCard(tint: nil))
-
-            footer
-                .padding(.top, 2)
         }
     }
 
@@ -359,11 +362,16 @@ public struct ContentView: View {
             ],
             spacing: 10
         ) {
-            StatCell(title: "当前电量", value: "\(snapshot?.percent ?? 0)%")
+            // 「当前电量」不在这里重复：顶栏和菜单栏都已经显示百分比。
             StatCell(title: "循环次数", value: "\(snapshot?.cycleCount ?? 0) 次")
             StatCell(title: "设计额定容量", value: "\(snapshot?.designCapacity ?? 0) mAh")
             StatCell(title: "当前实际容量", value: "\(snapshot?.fullChargeCapacity ?? 0) mAh")
             StatCell(title: "电池健康度", value: "\(snapshot?.healthPercent ?? 0)%")
+            StatCell(
+                title: "电池温度",
+                value: snapshot?.batteryTemperatureCelsius.map { String(format: "%.1f ℃", $0) } ?? "--",
+                tint: (snapshot?.batteryTemperatureCelsius ?? 0) >= 40 ? PowerPalette.amber : nil
+            )
             StatCell(title: "剩余容量", value: "\(snapshot?.remainingCapacity ?? 0) mAh")
         }
     }
@@ -383,7 +391,55 @@ public struct ContentView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            DockToggle(isOn: $dockSettings.showInDock)
+            CapsuleToggle(
+                isOn: $dockSettings.showInDock,
+                label: "Dock 栏图标",
+                onValue: "显示",
+                offValue: "隐藏"
+            )
+        }
+    }
+
+    /// 开机自启动开关。系统要求批准时给出一次性提示，失败时显示系统原文。
+    private var launchAtLoginRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "power")
+                    .font(.system(size: 13))
+                    .foregroundStyle(PowerPalette.mint)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("开机自启动")
+                        .font(.caption)
+                    Text("登录后自动在菜单栏运行")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                CapsuleToggle(
+                    isOn: Binding(
+                        get: { launchAtLogin.isRegistered },
+                        set: { launchAtLogin.setRegistered($0) }
+                    ),
+                    label: "开机自启动",
+                    onValue: "已开启",
+                    offValue: "已关闭"
+                )
+            }
+
+            if launchAtLogin.needsApproval {
+                Text("已登记，需在系统设置的「登录项」中允许")
+                    .font(.caption2)
+                    .foregroundStyle(PowerPalette.amber)
+                    .onTapGesture { launchAtLogin.openSystemSettings() }
+                    .help("打开系统设置 › 通用 › 登录项")
+            }
+
+            if let error = launchAtLogin.lastError {
+                Text(error)
+                    .font(.caption2)
+                    .foregroundStyle(PowerPalette.amber)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
@@ -413,20 +469,6 @@ public struct ContentView: View {
                 .font(.caption2)
                 .foregroundStyle(cleanup.errorText == nil ? Color.secondary : PowerPalette.amber)
                 .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    // MARK: - Footer
-
-    private var footer: some View {
-        HStack {
-            Spacer()
-            Text("退出")
-                .font(.caption)
-                .foregroundStyle(PowerPalette.violet)
-                .onTapGesture {
-                    NSApplication.shared.terminate(nil)
-                }
         }
     }
 
@@ -477,6 +519,12 @@ public struct ContentView: View {
                 .padding(.vertical, 10)
                 .modifier(GlassCard(tint: nil))
 
+            // 开机自启动
+            launchAtLoginRow
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .modifier(GlassCard(tint: nil))
+
             // 旧版放电模式留下的授权（仅当确实存在时显示）
             if cleanup.isInstalled {
                 cleanupRow
@@ -498,6 +546,8 @@ public struct ContentView: View {
             .padding(.vertical, 8)
             .modifier(GlassCard(tint: PowerPalette.violet.opacity(0.08)))
         }
+        // 用户可能在系统设置里改过登录项状态，进设置页时对一次真实值。
+        .onAppear { launchAtLogin.refresh() }
     }
 
     /// 单个图标样式选项卡片（含小预览）。
@@ -824,6 +874,28 @@ private struct LimitSlider: View {
     }
 }
 
+/// 17pt 白圆里的小转圈：一段圆弧匀速旋转。
+/// 系统 `ProgressView` 在这个尺寸下线条太细、对比度太低，几乎看不见，所以自绘。
+private struct MiniSpinner: View {
+    @State private var angle: Double = 0
+
+    var body: some View {
+        Circle()
+            .trim(from: 0, to: 0.72)
+            .stroke(
+                Color.black.opacity(0.55),
+                style: StrokeStyle(lineWidth: 1.7, lineCap: .round)
+            )
+            .frame(width: 9, height: 9)
+            .rotationEffect(.degrees(angle))
+            .onAppear {
+                withAnimation(.linear(duration: 0.85).repeatForever(autoreverses: false)) {
+                    angle = 360
+                }
+            }
+    }
+}
+
 /// 顶栏低电量开关：胶囊里直接写「低电量」三字，点按即切换；
 /// 开启时底色、描边和文字一起平滑过渡成琥珀黄，滑块同时从左侧滑到右侧。
 /// 开关进行中（调用 pmset / 等待授权）时，滑块位置换成一个小转圈，避免状态来回跳。
@@ -833,6 +905,9 @@ private struct LowPowerPill: View {
     let isInteractive: Bool
     let help: String
     let action: () -> Void
+
+    /// 只有用户点过之后才开启动画：面板刚打开、状态从系统同步过来时不该看到滑动。
+    @State private var animatesChanges = false
 
     private let width: CGFloat = 62
     private let height: CGFloat = 22
@@ -858,69 +933,87 @@ private struct LowPowerPill: View {
                 .foregroundStyle(isOn ? Color.black.opacity(0.74) : Color.secondary)
                 .offset(x: isOn ? -textOffset : textOffset)
 
-            Group {
-                if isWorking {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .scaleEffect(0.6)
-                } else {
-                    Circle()
-                        .fill(Color.white)
-                        .shadow(color: .black.opacity(0.16), radius: 1.2, y: 0.6)
-                }
-            }
-            .frame(width: knob, height: knob)
-            .offset(x: isOn ? travel : -travel)
+            knobView
         }
         .frame(width: width, height: height)
         .contentShape(Capsule())
         .onTapGesture {
             guard !isWorking else { return }
+            // 第一次交互后才让位置变化带上动画，避免打开面板时状态回填造成「跳一下」。
+            animatesChanges = true
             action()
         }
         .opacity(isInteractive ? 1 : 0.45)
         .allowsHitTesting(isInteractive)
-        // 颜色与滑块位置一起渐变，时长稍长一点，让「变黄」看得见过程。
-        .animation(.easeInOut(duration: 0.38), value: isOn)
-        .animation(.easeInOut(duration: 0.2), value: isWorking)
+        // 滑块用弹性曲线走位，颜色跟着同一条曲线过渡，看起来是一次连贯的移动。
+        .animation(animatesChanges ? .spring(response: 0.34, dampingFraction: 0.74) : nil, value: isOn)
+        .animation(.easeOut(duration: 0.18), value: isWorking)
         .help(help)
         .accessibilityElement()
         .accessibilityLabel("低电量模式")
         .accessibilityValue(isOn ? "已开启" : "已关闭")
         .accessibilityAddTraits(.isButton)
     }
+
+    /// 滑块本体。
+    ///
+    /// 之前工作时是把圆形整个换成 `ProgressView`，视图身份变了，位置变化就没有过渡，
+    /// 看起来是「等待结束后滑块直接闪到另一侧」。现在圆形始终在，转圈叠在它里面，
+    /// 位移可以一路插值过去。
+    private var knobView: some View {
+        ZStack {
+            Circle()
+                .fill(Color.white)
+                .shadow(color: .black.opacity(0.16), radius: 1.2, y: 0.6)
+                .opacity(isWorking ? 0.92 : 1)
+
+            if isWorking {
+                // 自绘小转圈：系统的 ProgressView 在 17pt 白圆里对比度太低，几乎看不见。
+                MiniSpinner()
+            }
+        }
+        .frame(width: knob, height: knob)
+        .offset(x: isOn ? travel : -travel)
+    }
 }
 
 /// 自绘开关，避免原生 Toggle 在菜单栏面板 / 离屏渲染中的样式差异。
-private struct DockToggle: View {
+/// 自绘胶囊开关，避免原生 Toggle 在菜单栏面板 / 离屏渲染中的样式差异。
+private struct CapsuleToggle: View {
     @Binding var isOn: Bool
+    let label: String
+    var onValue: String = "开启"
+    var offValue: String = "关闭"
 
     private let width: CGFloat = 36
     private let height: CGFloat = 20
+    private var knobSize: CGFloat { height - 4 }
+    /// 用位移而不是 ZStack 的 alignment：对齐方式不可插值，切换时会直接跳到另一侧。
+    private var travel: CGFloat { (width - knobSize) / 2 - 2 }
 
     var body: some View {
-        ZStack(alignment: isOn ? .trailing : .leading) {
+        ZStack {
             Capsule()
                 .fill(isOn ? PowerPalette.mint : Color.secondary.opacity(0.28))
             Circle()
                 .fill(Color.white)
-                .frame(width: height - 4, height: height - 4)
+                .frame(width: knobSize, height: knobSize)
                 .shadow(radius: 1, y: 0.5)
-                .padding(.horizontal, 2)
+                .offset(x: isOn ? travel : -travel)
         }
         .frame(width: width, height: height)
         .contentShape(Capsule())
-        .onTapGesture {
-            withAnimation(.easeInOut(duration: 0.18)) { isOn.toggle() }
-        }
-        .accessibilityLabel("Dock 栏图标")
-        .accessibilityValue(isOn ? "显示" : "隐藏")
+        .onTapGesture { isOn.toggle() }
+        .animation(.spring(response: 0.3, dampingFraction: 0.76), value: isOn)
+        .accessibilityLabel(label)
+        .accessibilityValue(isOn ? onValue : offValue)
     }
 }
 
 private struct StatCell: View {
     let title: String
     let value: String
+    var tint: Color? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -929,6 +1022,7 @@ private struct StatCell: View {
                 .foregroundStyle(.secondary)
             Text(value)
                 .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(tint ?? Color.primary)
                 .lineLimit(1)
                 .truncationMode(.tail)
         }
