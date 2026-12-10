@@ -27,8 +27,6 @@ public final class UpdateChecker: ObservableObject {
     @Published public private(set) var latestNotes: String = ""
     @Published public private(set) var isAutoCheckEnabled: Bool
     @Published public private(set) var lastCheckAt: Date?
-    /// 用户填写的更新代理（`host:port`）。留空表示直连。
-    @Published public private(set) var proxyAddress: String
 
     /// 当前安装的版本号（取自 App 的 Info.plist）。
     public var currentVersion: String {
@@ -43,21 +41,14 @@ public final class UpdateChecker: ObservableObject {
     private static var apiBase: String {
         ProcessInfo.processInfo.environment["WATTCH_UPDATE_API_BASE"] ?? "https://api.github.com"
     }
-    private static var webBase: String {
-        ProcessInfo.processInfo.environment["WATTCH_UPDATE_WEB_BASE"] ?? "https://github.com"
-    }
     private static let autoKey = "BatteryPower.autoCheckUpdates"
     private static let lastCheckKey = "BatteryPower.lastUpdateCheck"
-    private static let skippedKey = "BatteryPower.skippedUpdateVersion"
-    private static let proxyKey = "BatteryPower.updateProxy"
     /// 后台检查间隔。
     private static let interval: TimeInterval = 24 * 60 * 60
 
     private var timer: Timer?
     private var isBusy = false
     private var isInstalling = false
-    /// 代理变更后需要重建会话，这里缓存当前配置对应的会话。
-    private var sessionCache: (proxy: String, session: URLSession)?
 
     /// 更新链路的诊断日志：排查「检查了却没装」这类问题时不用猜。
     private static func log(_ message: String) {
@@ -84,60 +75,20 @@ public final class UpdateChecker: ObservableObject {
         }
         isAutoCheckEnabled = defaults.bool(forKey: Self.autoKey)
         lastCheckAt = defaults.object(forKey: Self.lastCheckKey) as? Date
-        // 环境变量优先，便于自动化验证代理分支；正常运行时读设置里的值。
-        proxyAddress = ProcessInfo.processInfo.environment["WATTCH_UPDATE_PROXY"]
-            ?? defaults.string(forKey: Self.proxyKey)
-            ?? ""
     }
 
-    // MARK: - 代理
-
-    /// 设置更新代理。接受 `host:port`，也接受 `http://host:port`；空字符串表示直连。
-    public func setProxy(_ value: String) {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        proxyAddress = trimmed
-        UserDefaults.standard.set(trimmed, forKey: Self.proxyKey)
-        sessionCache = nil
-    }
-
-    /// 解析 `host:port`。端口缺失时按 8080 处理，解析不出主机名就返回 nil。
-    private static func parseProxy(_ raw: String) -> (host: String, port: Int)? {
-        var text = raw.trimmingCharacters(in: .whitespaces)
-        guard !text.isEmpty else { return nil }
-        for prefix in ["http://", "https://", "socks5://", "socks://"] where text.hasPrefix(prefix) {
-            text = String(text.dropFirst(prefix.count))
-        }
-        if text.hasSuffix("/") { text.removeLast() }
-        let parts = text.split(separator: ":")
-        guard let host = parts.first, !host.isEmpty else { return nil }
-        let port = parts.count > 1 ? (Int(parts[1]) ?? 8080) : 8080
-        guard (1...65535).contains(port) else { return nil }
-        return (String(host), port)
-    }
-
-    /// 带代理配置的会话。直连失败的主因通常是网络不可达，而不是超时设置太短，
-    /// 所以这里只把超时放到 20 秒，真正的解法是让用户能走代理。
-    private var session: URLSession {
-        if let cached = sessionCache, cached.proxy == proxyAddress { return cached.session }
+    /// 更新用的会话：不缓存响应，单次请求 20 秒超时。
+    ///
+    /// 走系统直连即可——TUN 模式的代理在系统层面就接管了流量，
+    /// 不需要（也不该）在这里塞代理配置。
+    private lazy var session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 300
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.waitsForConnectivity = false
-        if let proxy = Self.parseProxy(proxyAddress) {
-            config.connectionProxyDictionary = [
-                "HTTPEnable": 1,
-                "HTTPProxy": proxy.host,
-                "HTTPPort": proxy.port,
-                "HTTPSEnable": 1,
-                "HTTPSProxy": proxy.host,
-                "HTTPSPort": proxy.port,
-            ]
-        }
-        let session = URLSession(configuration: config)
-        sessionCache = (proxyAddress, session)
-        return session
-    }
+        return URLSession(configuration: config)
+    }()
 
     // MARK: - 偏好
 
@@ -187,11 +138,6 @@ public final class UpdateChecker: ObservableObject {
         defer { ProcessInfo.processInfo.endActivity(activity) }
         Self.log("检查开始 interactive=\(interactive) 当前=\(currentVersion)")
 
-        defer {
-            lastCheckAt = Date()
-            UserDefaults.standard.set(lastCheckAt, forKey: Self.lastCheckKey)
-        }
-
         do {
             let release = try await fetchLatestRelease()
             latestVersion = release.version
@@ -213,6 +159,9 @@ public final class UpdateChecker: ObservableObject {
                     presentUpToDate()
                 }
             }
+            // 只有真正问到 GitHub 才推进计时；失败不推进，下次启动还会再试。
+            lastCheckAt = Date()
+            UserDefaults.standard.set(lastCheckAt, forKey: Self.lastCheckKey)
         } catch {
             Self.log("检查失败：\(error.localizedDescription)")
             status = .failed(error.localizedDescription)
@@ -254,6 +203,8 @@ public final class UpdateChecker: ObservableObject {
         Self.log("挂载中 \(dmg.lastPathComponent)")
         let mountPoint = try mount(dmg: dmg)
         Self.log("挂载点 \(mountPoint)")
+        // 镜像已在内存里挂住，源文件可以删；否则每更新一次就留一份 450KB 的 dmg。
+        try? FileManager.default.removeItem(at: dmg)
         // 只有真正交给安装脚本后，才由脚本负责卸载；其余路径都在这里兜底卸载。
         var handedOff = false
         defer { if !handedOff { detach(mountPoint) } }
@@ -268,7 +219,7 @@ public final class UpdateChecker: ObservableObject {
         guard version == expectedVersion else {
             throw UpdateError.versionMismatch(expectedVersion, version ?? "未知")
         }
-        // 回退路径拿不到摘要，这里再确认装进来的是本 App，而不是别的包。
+        // 即便摘要校验通过，也再确认装进来的是本 App，不是同名的其他包。
         guard info?["CFBundleIdentifier"] as? String == "local.workbuddy.BatteryPower" else {
             throw UpdateError.badPackage
         }
@@ -292,13 +243,37 @@ public final class UpdateChecker: ObservableObject {
         let script = """
         #!/bin/sh
         # 等待旧进程退出后再替换，避免把自己删掉。
-        while /bin/kill -0 "$1" 2>/dev/null; do /bin/sleep 0.2; done
+        i=0
+        while /bin/kill -0 "$1" 2>/dev/null; do
+            i=$((i + 1))
+            [ "$i" -gt 100 ] && break
+            /bin/sleep 0.2
+        done
         SRC="$2"; DST="$3"; MOUNT="$4"
-        /bin/rm -rf "$DST" || exit 1
-        /bin/cp -R "$SRC" "$DST" || exit 1
+
+        if [ ! -d "$SRC" ]; then
+            /usr/bin/open "$DST"
+            /bin/rm -f "$0"
+            exit 1
+        fi
+
+        # 先把旧包挪开而不是直接删：复制失败时还能还原，不至于连 App 都没了。
+        /bin/rm -rf "$DST.bak"
+        /bin/mv "$DST" "$DST.bak" || exit 1
+        if ! /bin/cp -R "$SRC" "$DST"; then
+            /bin/rm -rf "$DST"
+            /bin/mv "$DST.bak" "$DST"
+            /usr/bin/open "$DST"
+            /bin/rm -f "$0"
+            exit 1
+        fi
+        /bin/rm -rf "$DST.bak"
+
         /usr/bin/xattr -dr com.apple.quarantine "$DST" 2>/dev/null
         /usr/bin/hdiutil detach "$MOUNT" -quiet 2>/dev/null
         /usr/bin/open "$DST"
+        # 脚本自己收尾，避免每次更新都在临时目录留一个文件。
+        /bin/rm -f "$0"
         """
         let scriptURL = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("wattch-update-\(UUID().uuidString).sh")
@@ -337,36 +312,9 @@ public final class UpdateChecker: ObservableObject {
         let digest: String?
     }
 
-    /// 依次尝试三条路径：API（带摘要）→ Atom 订阅 → `releases/latest` 跳转。
-    ///
-    /// 受限网络常常在 TLS 阶段就拒绝 `api.github.com`，多一条路径就多一次机会；
-    /// 后两条拿不到摘要，安全性由安装前的「版本号 + Bundle ID」校验补上。
+    /// 读取最新 Release。只走官方 API：它同时提供版本号与附件摘要，
+    /// 摘要能保证下载到的安装包没被掉包，这比多几条备用路径更重要。
     private func fetchLatestRelease() async throws -> Release {
-        var errors: [Error] = []
-
-        do { return try await releaseFromAPI() } catch {
-            Self.log("API 路径失败：\(error.localizedDescription)")
-            errors.append(error)
-        }
-        do { return try await releaseFromAtom() } catch {
-            Self.log("Atom 路径失败：\(error.localizedDescription)")
-            errors.append(error)
-        }
-        do { return try await releaseFromRedirect() } catch {
-            Self.log("跳转路径失败：\(error.localizedDescription)")
-            errors.append(error)
-        }
-        // 网络不通是根因，解析失败只是它的表象，优先把前者报给用户。
-        if let network = errors.first(where: {
-            if case UpdateError.network = $0 { return true }
-            return false
-        }) {
-            throw network
-        }
-        throw errors.last ?? UpdateError.network("无法连接 GitHub")
-    }
-
-    private func releaseFromAPI() async throws -> Release {
         guard let url = URL(string: "\(Self.apiBase)/repos/\(Self.repo)/releases/latest") else {
             throw UpdateError.network("更新地址无效")
         }
@@ -393,6 +341,9 @@ public final class UpdateChecker: ObservableObject {
             let downloadURL = URL(string: urlString)
         else { throw UpdateError.noAsset }
 
+        if (asset["digest"] as? String) == nil {
+            Self.log("警告：该 Release 附件没有摘要，下载后只能校验版本与 Bundle ID")
+        }
         return Release(
             version: tag.hasPrefix("v") ? String(tag.dropFirst()) : tag,
             notes: json["body"] as? String ?? "",
@@ -400,74 +351,6 @@ public final class UpdateChecker: ObservableObject {
             dmgName: name,
             digest: (asset["digest"] as? String)
         )
-    }
-
-    /// 订阅源由 `github.com` 提供，与 API 不是同一台服务，常能绕过 API 的限制。
-    /// 条目里带 `tag:github.com,2008:Repository/<id>/v1.5`，从中取版本号。
-    private func releaseFromAtom() async throws -> Release {
-        guard let url = URL(string: "\(Self.webBase)/\(Self.repo)/releases/latest.atom") else {
-            throw UpdateError.network("更新地址无效")
-        }
-        var request = URLRequest(url: url)
-        request.setValue("Wattch", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await send(request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw UpdateError.network("订阅源不可用")
-        }
-        let text = String(decoding: data, as: UTF8.self)
-        guard let range = text.range(of: #"Repository/\d+/([^<]+)"#, options: .regularExpression),
-              let tag = text[range].split(separator: "/").last.map(String.init),
-              !tag.isEmpty
-        else { throw UpdateError.badResponse }
-
-        let title = firstMatch(in: text, pattern: #"<title>([^<]+)</title>"#) ?? ""
-        Self.log("Atom 读到 \(tag)")
-        return try await guessRelease(tag: tag, notes: title)
-    }
-
-    /// 请求 `releases/latest`，跟随跳转后最终的 URL 末段就是 tag。
-    private func releaseFromRedirect() async throws -> Release {
-        guard let url = URL(string: "\(Self.webBase)/\(Self.repo)/releases/latest") else {
-            throw UpdateError.network("更新地址无效")
-        }
-        var request = URLRequest(url: url)
-        request.setValue("Wattch", forHTTPHeaderField: "User-Agent")
-        let (_, response) = try await send(request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw UpdateError.network("GitHub 返回 \((response as? HTTPURLResponse)?.statusCode ?? -1)")
-        }
-        guard let finalURL = response.url,
-              let tag = finalURL.pathComponents.last,
-              tag.hasPrefix("v")
-        else { throw UpdateError.network("未能从发布页解析出版本号") }
-
-        Self.log("跳转读到 \(tag)")
-        return try await guessRelease(tag: tag, notes: "")
-    }
-
-    /// 没有 API 时只能按发布约定拼下载地址，再用 HEAD 确认附件确实存在。
-    private func guessRelease(tag: String, notes: String) async throws -> Release {
-        let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
-        for name in ["Wattch-\(version).dmg", "wattch-\(version).dmg"] {
-            guard let url = URL(string: "\(Self.webBase)/\(Self.repo)/releases/download/\(tag)/\(name)") else {
-                continue
-            }
-            var request = URLRequest(url: url)
-            request.httpMethod = "HEAD"
-            request.setValue("Wattch", forHTTPHeaderField: "User-Agent")
-            if let (_, response) = try? await send(request),
-               let http = response as? HTTPURLResponse,
-               http.statusCode == 200 {
-                return Release(
-                    version: version,
-                    notes: notes,
-                    dmgURL: url,
-                    dmgName: name,
-                    digest: nil
-                )
-            }
-        }
-        throw UpdateError.noAsset
     }
 
     /// 发一次请求，失败重试一次；`URLError` 统一翻译成用户能看懂的话。
@@ -486,43 +369,18 @@ public final class UpdateChecker: ObservableObject {
                 }
             }
         }
-        throw translate(lastError ?? UpdateError.network("无法连接 GitHub"))
+        throw Self.translate(lastError ?? UpdateError.network("无法连接 GitHub"))
     }
 
-    private func translate(_ error: Error) -> Error {
-        guard let urlError = error as? URLError else {
-            // 代理连不上时 CFNetwork 会给出自己的域与错误码，不是 URLError。
-            let ns = error as NSError
-            if ns.domain == "kCFErrorDomainCFNetwork" {
-                return UpdateError.network(
-                    proxyAddress.isEmpty
-                        ? "无法连接 GitHub，请检查网络。"
-                        : "经代理 \(proxyAddress) 无法连接 GitHub，请检查地址与端口（代理软件是否在运行）。"
-                )
-            }
-            return error
-        }
+    private static func translate(_ error: Error) -> Error {
+        guard let urlError = error as? URLError else { return error }
         switch urlError.code {
         case .timedOut, .cannotConnectToHost, .networkConnectionLost,
              .cannotFindHost, .secureConnectionFailed, .notConnectedToInternet:
-            let hasProxy = !proxyAddress.isEmpty
-            return UpdateError.network(
-                hasProxy
-                    ? "经代理 \(proxyAddress) 仍无法连接 GitHub，请检查代理是否可用。"
-                    : "连接 GitHub 超时。当前网络可能无法访问 GitHub，可在设置里填写代理后重试。"
-            )
+            return UpdateError.network("无法连接 GitHub，请检查网络。")
         default:
             return UpdateError.network(urlError.localizedDescription)
         }
-    }
-
-    /// 取第一个正则匹配，并去掉最外层的尖括号标签。
-    private func firstMatch(in text: String, pattern: String) -> String? {
-        guard let range = text.range(of: pattern, options: .regularExpression) else { return nil }
-        let matched = String(text[range])
-        guard let open = matched.firstIndex(of: ">"), let close = matched.lastIndex(of: "<"),
-              open < close else { return nil }
-        return String(matched[matched.index(after: open)..<close])
     }
 
     private func download(_ release: Release) async throws -> URL {
@@ -547,7 +405,7 @@ public final class UpdateChecker: ObservableObject {
                 }
             }
         }
-        throw translate(lastError ?? UpdateError.network("下载失败"))
+        throw Self.translate(lastError ?? UpdateError.network("下载失败"))
     }
 
     /// 有摘要就比对摘要；回退路径没有摘要，改为在挂载后校验版本号与 Bundle ID。
@@ -608,7 +466,7 @@ public final class UpdateChecker: ObservableObject {
         case .alertThirdButtonReturn:
             openReleasePage()
         default:
-            UserDefaults.standard.set(release.version, forKey: Self.skippedKey)
+            break
         }
     }
 
@@ -645,7 +503,7 @@ public final class UpdateChecker: ObservableObject {
     }
 
     public func openReleasePage() {
-        if let url = URL(string: "\(Self.webBase)/\(Self.repo)/releases/latest") {
+        if let url = URL(string: "https://github.com/\(Self.repo)/releases/latest") {
             NSWorkspace.shared.open(url)
         }
     }

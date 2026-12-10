@@ -468,27 +468,11 @@ public struct ContentView: View {
                 }
             }
 
-            // 受限网络下直连 GitHub 会超时，这里允许指定代理；失败时给一条手动通道。
-            HStack(spacing: 6) {
-                Text("代理")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                TextField("可选，如 127.0.0.1:7890", text: Binding(
-                    get: { updater.proxyAddress },
-                    set: { updater.setProxy($0) }
-                ))
-                .textFieldStyle(.plain)
-                .font(.caption2)
-                .monospacedDigit()
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(Color.secondary.opacity(0.10))
-                )
-
-                if case .failed = updater.status {
-                    Button("发布页") { updater.openReleasePage() }
+            // 检查失败时给一条手动通道，不必让用户去翻日志。
+            if case .failed = updater.status {
+                HStack(spacing: 6) {
+                    Spacer()
+                    Button("打开发布页") { updater.openReleasePage() }
                         .buttonStyle(.plain)
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(PowerPalette.violet)
