@@ -6,6 +6,170 @@ import SwiftUI
 
 
 
+// `--icon-big`：把单个图标放大 8 倍，检查描边、填充与数字镂空的接缝。
+if CommandLine.arguments.contains("--icon-big") {
+    let percents = [100, 88, 62, 12]
+    let scale: CGFloat = 8
+    let icon = NSSize(width: 31 * scale, height: 18 * scale)
+    let size = NSSize(width: icon.width, height: icon.height * CGFloat(percents.count))
+    let sheet = NSImage(size: size)
+    sheet.lockFocus()
+    NSColor.white.setFill()
+    NSRect(origin: .zero, size: size).fill()
+    for (index, percent) in percents.enumerated() {
+        NSAppearance(named: .aqua)?.performAsCurrentDrawingAppearance {
+            let image = MenuBarIconFactory.batteryWithInnerNumber(percent: percent, tint: .normal)
+            image.draw(in: NSRect(
+                x: 0,
+                y: size.height - CGFloat(index + 1) * icon.height,
+                width: icon.width,
+                height: icon.height
+            ))
+        }
+    }
+    sheet.unlockFocus()
+    if let tiff = sheet.tiffRepresentation,
+       let rep = NSBitmapImageRep(data: tiff),
+       let png = rep.representation(using: .png, properties: [:]) {
+        try? png.write(to: URL(fileURLWithPath: "/tmp/wattch_icon_big.png"))
+        print("WROTE /tmp/wattch_icon_big.png")
+    }
+    exit(0)
+}
+
+// `--icon-sheet`：把「数字在电池内」的菜单栏图标按不同电量、明暗背景拼成对照图。
+// 用于检查外框比例、填充宽度、数字大小与镂空效果，不弹窗口。
+if CommandLine.arguments.contains("--icon-sheet") {
+    let percents = [100, 88, 62, 35, 12, 3]
+    let tintStates: [(String, MenuBarTint)] = [
+        ("normal", .normal), ("onPower", .onPower), ("lowPower", .lowPower)
+    ]
+    let cell = NSSize(width: 76, height: 40)
+    let size = NSSize(
+        width: cell.width * CGFloat(percents.count),
+        height: cell.height * CGFloat(tintStates.count) * 2
+    )
+    let sheet = NSImage(size: size)
+    sheet.lockFocus()
+    // 上半区浅色菜单栏底，下半区深色，检查 template 图在两种外观下的可读性。
+    NSColor.white.setFill()
+    NSRect(x: 0, y: 0, width: size.width, height: size.height / 2).fill()
+    NSColor(white: 0.08, alpha: 1).setFill()
+    NSRect(x: 0, y: size.height / 2, width: size.width, height: size.height / 2).fill()
+
+    for (row, state) in tintStates.enumerated() {
+        for (column, percent) in percents.enumerated() {
+            for (half, appearanceName) in [NSAppearance.Name.aqua, .darkAqua].enumerated() {
+                let originY = CGFloat(row) * cell.height + (half == 0 ? 0 : size.height / 2)
+                let box = NSRect(
+                    x: CGFloat(column) * cell.width,
+                    y: originY,
+                    width: cell.width,
+                    height: cell.height
+                )
+                NSAppearance(named: appearanceName)?.performAsCurrentDrawingAppearance {
+                    // 左半边画图标本体，右半边留空，方便对比宽度。
+                    let icon = MenuBarIconFactory.batteryWithInnerNumber(percent: percent, tint: state.1)
+                    icon.draw(in: box.insetBy(dx: 10, dy: 10))
+                }
+            }
+        }
+    }
+    sheet.unlockFocus()
+
+    guard let tiff = sheet.tiffRepresentation,
+          let rep = NSBitmapImageRep(data: tiff),
+          let png = rep.representation(using: .png, properties: [:]) else {
+        print("ICON_SHEET_FAILED")
+        exit(1)
+    }
+    try? png.write(to: URL(fileURLWithPath: "/tmp/wattch_icons.png"))
+    print("WROTE /tmp/wattch_icons.png")
+    exit(0)
+}
+
+// `--icon-gap`：把图标按 8 倍位图渲染后扫描像素，实测数字墨迹到电池上/下沿的距离。
+// 纯数值校验，不截图、不依赖肉眼看。
+if CommandLine.arguments.contains("--icon-gap") {
+    let scale: CGFloat = 16
+    for percent in [3, 35, 62, 88, 100] {
+        let icon = MenuBarIconFactory.batteryWithInnerNumber(percent: percent, tint: .normal)
+        let pxW = Int(icon.size.width * scale)
+        let pxH = Int(icon.size.height * scale)
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: pxW, pixelsHigh: pxH,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ), let bitmapContext = NSGraphicsContext(bitmapImageRep: rep) else { continue }
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = bitmapContext
+        // 位图按 8 倍建立，这里把坐标系同样放大，再按图标的自然尺寸绘制。
+        bitmapContext.cgContext.scaleBy(x: scale, y: scale)
+        icon.draw(in: NSRect(origin: .zero, size: icon.size))
+        NSGraphicsContext.restoreGraphicsState()
+
+        // 画在透明底上：本体有不透明度，打孔处 alpha 为 0，用 alpha 判定最可靠。
+        func alpha(_ x: Int, _ y: Int) -> CGFloat {
+            rep.colorAt(x: x, y: y)?.alphaComponent ?? 0
+        }
+        // 每行先取该行的实体范围（alpha>0.2 的首尾像素），再在这段内部找打孔，
+        // 这样圆角处的空白不会被误判成数字。
+        var bodyRows: [Int] = []
+        var rowRanges: [Int: (Int, Int)] = [:]
+        for y in 0..<pxH {
+            var first = -1
+            var last = -1
+            // 轨道是 50% 透明，阈值放宽到 0.2 才能覆盖「未充到」的那一段。
+            for x in 0..<pxW where alpha(x, y) > 0.2 {
+                if first < 0 { first = x }
+                last = x
+            }
+            if first >= 0, last - first > pxW / 3 {
+                bodyRows.append(y)
+                rowRanges[y] = (first, last)
+            }
+        }
+        var glyphRows: [Int] = []
+        for y in bodyRows {
+            guard let range = rowRanges[y], range.1 - range.0 > 8 else { continue }
+            var holes = 0
+            for x in (range.0 + 3)...(range.1 - 3) where alpha(x, y) < 0.1 { holes += 1 }
+            if holes > 1 { glyphRows.append(y) }
+        }
+        guard let bodyTop = bodyRows.first, let bodyBottom = bodyRows.last,
+              let glyphTop = glyphRows.first, let glyphBottom = glyphRows.last else {
+            print("\(percent)% 扫描失败（body=\(bodyRows.count) glyph=\(glyphRows.count)）")
+            continue
+        }
+        let topGap = Double(glyphTop - bodyTop) / Double(scale)
+        let bottomGap = Double(bodyBottom - glyphBottom) / Double(scale)
+        print(String(
+            format: "%3d%%  顶隙=%.3fpt  底隙=%.3fpt  差=%.3fpt  %@",
+            percent, topGap, bottomGap, topGap - bottomGap,
+            abs(topGap - bottomGap) < 0.2 ? "OK" : "MISMATCH"
+        ))
+    }
+    exit(0)
+}
+
+// `--icon-metrics`：直接打印图标内数字的排版度量，核对上下间距是否相等（不截图）。
+if CommandLine.arguments.contains("--icon-metrics") {
+    for percent in [0, 3, 12, 62, 88, 100] {
+        let metrics = MenuBarIconFactory.contentMetrics(percent: percent)
+        print(String(
+            format: "%3d%%  字号=%.2f  顶隙=%.3f  底隙=%.3f  差=%.4f  %@",
+            percent,
+            metrics.fontSize,
+            metrics.topGap,
+            metrics.bottomGap,
+            metrics.topGap - metrics.bottomGap,
+            metrics.isVerticallyBalanced ? "OK" : "MISMATCH"
+        ))
+    }
+    exit(0)
+}
+
 // `--store-trace`：不弹窗，直接走 App 的 PowerStore 采样链路，验证真实刷新节奏。
 if CommandLine.arguments.contains("--store-trace") {
     Task { @MainActor in
@@ -14,11 +178,12 @@ if CommandLine.arguments.contains("--store-trace") {
             store.refreshPower()
             let display = store.displaySnapshot
             print(String(
-                format: "%02d 系统=%5.1fW 充电器=%5.1fW 电池=%5.1fW",
+                format: "%02d 系统=%5.1fW 充电器=%5.1fW 充入=%5.1fW 输出=%5.1fW",
                 index,
                 display?.systemPowerWatts ?? -1,
                 display?.chargerTotalWatts ?? -1,
-                display?.batteryDischargingWatts ?? display?.batteryChargingWatts ?? -1
+                display?.batteryChargingWatts ?? -1,
+                display?.batteryDischargingWatts ?? -1
             ))
             try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
@@ -97,6 +262,18 @@ final class PreviewDelegate: NSObject, NSApplicationDelegate {
                 batteryTelemetryMilliwatts: -15_000, adapterInputMilliwatts: 30_000,
                 adapterWatts: 30, adapterDescription: "Preview", minutesToEmpty: 180, minutesToFull: 65535,
                 batteryTemperatureCelsius: 33.6
+            )
+        case "holding":
+            // 接着电源但没在充电（刚到上限，或刚调高上限还没开始充）。
+            // 端电流只有 -60 mA，SMC PPBR 却有 0.8 W 残值——这一档要显示"未充电"，不能显示"电池输出"。
+            return BatterySnapshot(
+                percent: 90, cycleCount: 103, designCapacity: 8694, fullChargeCapacity: 7868,
+                remainingCapacity: 7115, voltage: 12700, instantAmperage: -60,
+                isCharging: false, externalConnected: true,
+                systemLoadMilliwatts: 20_000, systemPowerInMilliwatts: 20_000,
+                batteryTelemetryMilliwatts: 0, adapterInputMilliwatts: 20_000,
+                adapterWatts: 65, adapterDescription: "Preview", minutesToEmpty: 65535, minutesToFull: 65535,
+                batteryTemperatureCelsius: 31.2
             )
         default:
             // 纯电池供电：系统 22 W 全部来自电池。

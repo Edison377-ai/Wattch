@@ -31,6 +31,62 @@ if CommandLine.arguments.contains("--smc-trace") {
     exit(0)
 }
 
+// `--power-cases`：验证电池净功率判定，重点是「接电源但未充电」时不能把 PPBR 残值当成输出。
+if CommandLine.arguments.contains("--power-cases") {
+    var failures = 0
+    func check(
+        _ name: String,
+        charging: Bool,
+        external: Bool,
+        terminal: Double,
+        adapter: Double?,
+        system: Double?,
+        discharge: Double?,
+        expect: Double?
+    ) {
+        let value = BatteryPowerResolver.netWatts(
+            charging: charging,
+            externalConnected: external,
+            terminalWatts: terminal,
+            adapterWatts: adapter,
+            systemWatts: system,
+            dischargeWatts: discharge
+        )
+        let ok: Bool
+        switch (value, expect) {
+        case let (value?, expect?): ok = abs(value - expect) < 0.05
+        case (nil, nil): ok = true
+        default: ok = false
+        }
+        if !ok { failures += 1 }
+        let shown = value.map { String(format: "%+.2f W", $0) } ?? "nil"
+        let wanted = expect.map { String(format: "%+.2f W", $0) } ?? "nil"
+        print("\(ok ? "PASS" : "FAIL") \(name): \(shown)（期望 \(wanted)）")
+    }
+
+    // 正在充电：PDTR − PSTR
+    check("充电中 适配器 40 / 系统 20", charging: true, external: true,
+          terminal: 21, adapter: 40, system: 20, discharge: 0.83, expect: 20)
+    // 充电中但适配器读数缺失：不能退回 PPBR 的 0.83 W
+    check("充电中 缺 PDTR（PPBR 残值 0.83）", charging: true, external: true,
+          terminal: 21, adapter: nil, system: 20, discharge: 0.83, expect: nil)
+    // 接电源、尚未开始充电（刚调高上限）：PPBR 残值不能显示成输出
+    check("接电源 未充电（PPBR 残值 0.83）", charging: false, external: true,
+          terminal: -0.8, adapter: 40, system: 20, discharge: 0.83, expect: 0)
+    // 接电源、适配器功率不足，电池确实在补电
+    check("接电源 电池补电 15 W", charging: false, external: true,
+          terminal: -15, adapter: 20, system: 35, discharge: 15, expect: -15)
+    // 拔电瞬间：端实测开始反向，PPBR 仍是旧值
+    check("拔电瞬间 端实测 -30 W", charging: false, external: false,
+          terminal: -30, adapter: 0, system: 0, discharge: 0.83, expect: -30)
+    // 纯电池供电
+    check("电池供电 20 W", charging: false, external: false,
+          terminal: -20, adapter: nil, system: nil, discharge: 20, expect: -20)
+
+    print(failures == 0 ? "\n全部通过" : "\n\(failures) 项失败")
+    exit(failures == 0 ? 0 : 1)
+}
+
 // `--verify`：用构造数据验证各种异常遥测下的功率推导，不读真实硬件。
 if CommandLine.arguments.contains("--verify") {
     func make(

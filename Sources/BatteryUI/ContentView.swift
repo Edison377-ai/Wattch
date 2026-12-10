@@ -198,7 +198,14 @@ public struct ContentView: View {
                 : "充电中"
         }
         if s.externalConnected {
-            return "已接电源 · 电池供电"
+            // 接着电源却没在充电：可能是刚调高上限、系统还没开始充，也可能是到了上限。
+            // 只有电池确实在补电时才说「电池补电」，与「电池输出」那一栏保持一致。
+            if (displayed?.batteryDischargingWatts ?? 0) > 1 {
+                return "已接电源 · 电池补电"
+            }
+            return s.percent < store.chargeLimit
+                ? "已接电源 · 等待开始充电"
+                : "已接电源 · 未充电"
         }
         return s.minutesToEmpty < 65535 && s.minutesToEmpty > 0
             ? "电池供电 · 约 \(s.minutesToEmpty) 分钟剩余"

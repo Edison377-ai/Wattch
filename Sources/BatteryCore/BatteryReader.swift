@@ -90,7 +90,14 @@ public struct BatterySnapshot {
     public var batteryDischargingWatts: Double {
         let terminal = -batteryTerminalWatts
         let telemetry = -telemetryBatteryWatts
-        if terminal > 0.05 { return telemetry > 0.05 ? telemetry : terminal }
+        if terminal > 0.05 {
+            let value = telemetry > 0.05 ? telemetry : terminal
+            // 接着电源时，1 W 以内只是读表残值：SMC `PPBR` 在充电态会稳定吐 0.8 W，
+            // 端电流也会在 0 附近抖动。这一档不能显示成「电池在输出」，
+            // 否则会把「充入电池」顶掉；真实补电都在数瓦以上，不受影响。
+            if externalConnected && value < BatteryPowerResolver.idleFloorWatts { return 0 }
+            return value
+        }
         if terminal < -0.05 { return 0 }
         return max(0, telemetry)
     }
@@ -220,8 +227,19 @@ public struct BatterySnapshot {
                 : 0
         }
 
-        let netWatts = batteryNetMilliwatts.map { Double($0) / 1_000.0 }
+        let rawNetWatts = batteryNetMilliwatts.map { Double($0) / 1_000.0 }
             ?? Double(terminalMilliwatts) / 1_000.0
+        // 接着电源时，1 W 以内的负值只是读表残值：SMC `PPBR` 在充电态会稳定输出
+        // 约 0.8 W，端电流也会在 0 附近来回抖。把它当成「电池在输出」会顶掉
+        // 「充入电池」那一栏，所以这里统一归零；真实的补电都是数瓦以上，不受影响。
+        let netWatts: Double
+        if externalConnected,
+           rawNetWatts < 0,
+           abs(rawNetWatts) < BatteryPowerResolver.idleFloorWatts {
+            netWatts = 0
+        } else {
+            netWatts = rawNetWatts
+        }
 
         // 充电器输入有效时，电池端充电功率不可能超过它；异常读数夹到输入值。
         // 输入读数为 0 时不能反过来把真实的电池充电功率抹掉。

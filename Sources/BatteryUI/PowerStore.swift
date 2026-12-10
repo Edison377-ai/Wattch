@@ -111,35 +111,20 @@ public final class PowerStore: ObservableObject {
 
     /// 用 SMC 功率键推导电池净功率：正数充电、负数放电。
     ///
-    /// 充电时 `PPBR` 不是充电功率，改用 `PDTR - PSTR`；
-    /// 放电时 `PPBR` 本身就是放电功率，优先直接使用。
+    /// 具体分支见 `BatteryPowerResolver`：充电时用 `PDTR - PSTR`，放电时用 `PPBR`，
+    /// 接电源但未开始充电时归零，避免把 `PPBR` 的 0.8 W 残值显示成「电池输出」。
     private static func batteryNetWatts(
         from sample: SMCPowerSample,
         snapshot: BatterySnapshot
     ) -> Double? {
-        let adapter = sample.adapterWatts
-        let system = sample.systemWatts
-        let discharge = sample.batteryDischargeWatts
-
-        if snapshot.effectiveCharging {
-            if let adapter, let system, adapter > system {
-                return adapter - system
-            }
-            if let discharge, discharge > 0 {
-                return -discharge
-            }
-            if adapter != nil, system != nil { return 0 }
-            return nil
-        }
-
-        if let discharge, discharge > 0 {
-            return -discharge
-        }
-        if let adapter, let system {
-            // 未充电时即使充电器有富余，也不能显示成「充入电池」。
-            return min(0, adapter - system)
-        }
-        return nil
+        BatteryPowerResolver.netWatts(
+            charging: snapshot.effectiveCharging,
+            externalConnected: snapshot.externalConnected,
+            terminalWatts: snapshot.batteryTerminalWatts,
+            adapterWatts: sample.adapterWatts,
+            systemWatts: sample.systemWatts,
+            dischargeWatts: sample.batteryDischargeWatts
+        )
     }
 
     /// 展示用整机功耗。
