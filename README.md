@@ -24,6 +24,7 @@
 - **充电上限 80–100%**：到达上限自动停止充电，电量降回上限后自动恢复，避免长期满电存放。
 - **电池温度**：读电池包内的温度传感器（`AppleSmartBatteryPack`），超过 40 ℃ 时变琥珀色提醒。
 - **登录时启动**：设置里一个开关，走系统 `SMAppService`，可在「系统设置 › 通用 › 登录项」里看到并管理。
+- **自动检查更新**：每天查一次 GitHub Release；发现新版本可在菜单或设置里一键下载安装，装完自动重启。也可随时手动检查。受限网络可在设置里填写代理（`host:port`）。
 - **纯本地**：不联网、不上报、无遥测，不收集任何信息。
 
 ## 系统要求
@@ -35,7 +36,7 @@
 
 ### 下载现成包（推荐）
 
-从 [Releases](https://github.com/Edison377-ai/Wattch/releases/latest) 下载 `Wattch-1.4.dmg`，双击挂载后，把 **wattch** 图标拖到右侧的「Applications」文件夹上，然后推出磁盘映像即可。
+从 [Releases](https://github.com/Edison377-ai/Wattch/releases/latest) 下载 `Wattch-1.5.dmg`，双击挂载后，把 **wattch** 图标拖到右侧的「Applications」文件夹上，然后推出磁盘映像即可。
 
 本地 ad-hoc 签名、未做苹果公证，首次打开若提示「无法验证开发者」：右键 → 打开，或执行 `xattr -cr /Applications/Wattch.app`。
 

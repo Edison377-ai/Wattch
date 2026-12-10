@@ -88,6 +88,26 @@ if CommandLine.arguments.contains("--icon-sheet") {
     exit(0)
 }
 
+// `--update-check`：走一遍更新检查流程（可配合 WATTCH_FAKE_CURRENT / WATTCH_UPDATE_DRYRUN 验证）。
+if CommandLine.arguments.contains("--update-check") {
+    Task { @MainActor in
+        await UpdateChecker.shared.check(interactive: false)
+        let status: String
+        switch UpdateChecker.shared.status {
+        case .idle: status = "idle"
+        case .checking: status = "checking"
+        case .upToDate: status = "upToDate"
+        case let .available(version): status = "available(\(version))"
+        case .downloading: status = "downloading"
+        case .installing: status = "installing"
+        case let .failed(message): status = "failed(\(message))"
+        }
+        print("current=\(UpdateChecker.shared.currentVersion) status=\(status) latest=\(UpdateChecker.shared.latestVersion ?? "-")")
+        exit(0)
+    }
+    RunLoop.main.run()
+}
+
 // `--icon-gap`：把图标按 8 倍位图渲染后扫描像素，实测数字墨迹到电池上/下沿的距离。
 // 纯数值校验，不截图、不依赖肉眼看。
 if CommandLine.arguments.contains("--icon-gap") {

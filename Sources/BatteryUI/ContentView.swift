@@ -77,6 +77,7 @@ public struct ContentView: View {
     @ObservedObject var lowPower = LowPowerModeController.shared
     @ObservedObject var cleanup = HelperCleanup.shared
     @ObservedObject var launchAtLogin = LaunchAtLogin.shared
+    @ObservedObject var updater = UpdateChecker.shared
     @ObservedObject var panelVisibility = PanelVisibility.shared
     @State private var limitDraft: Double = 100
     @State private var showingSettings: Bool
@@ -416,6 +417,106 @@ public struct ContentView: View {
     }
 
     /// 开机自启动开关。系统要求批准时给出一次性提示，失败时显示系统原文。
+    /// 检查更新：自动检查开关 + 当前版本 + 手动检查入口。
+    private var updateRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 13))
+                    .foregroundStyle(PowerPalette.mint)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("自动检查更新")
+                        .font(.caption)
+                    Text("每天检查一次 GitHub Release")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                CapsuleToggle(
+                    isOn: Binding(
+                        get: { updater.isAutoCheckEnabled },
+                        set: { updater.setAutoCheck($0) }
+                    ),
+                    label: "自动检查更新",
+                    onValue: "已开启",
+                    offValue: "已关闭"
+                )
+            }
+
+            HStack(spacing: 6) {
+                Text("当前版本 \(updater.currentVersion)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(updateStatusText)
+                    .font(.caption2)
+                    .foregroundStyle(updateStatusColor)
+                if case .available = updater.status {
+                    Button("安装") {
+                        Task { @MainActor in await updater.check(interactive: true) }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(PowerPalette.mint)
+                } else {
+                    Button("检查") {
+                        Task { @MainActor in await updater.check(interactive: true) }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(PowerPalette.violet)
+                }
+            }
+
+            // 受限网络下直连 GitHub 会超时，这里允许指定代理；失败时给一条手动通道。
+            HStack(spacing: 6) {
+                Text("代理")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                TextField("可选，如 127.0.0.1:7890", text: Binding(
+                    get: { updater.proxyAddress },
+                    set: { updater.setProxy($0) }
+                ))
+                .textFieldStyle(.plain)
+                .font(.caption2)
+                .monospacedDigit()
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(Color.secondary.opacity(0.10))
+                )
+
+                if case .failed = updater.status {
+                    Button("发布页") { updater.openReleasePage() }
+                        .buttonStyle(.plain)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(PowerPalette.violet)
+                }
+            }
+        }
+    }
+
+    private var updateStatusText: String {
+        switch updater.status {
+        case .idle: return "未检查"
+        case .checking: return "正在检查…"
+        case .upToDate: return "已是最新"
+        case let .available(version): return "可更新到 \(version)"
+        case .downloading: return "正在下载…"
+        case .installing: return "正在安装…"
+        case let .failed(message): return message
+        }
+    }
+
+    private var updateStatusColor: Color {
+        switch updater.status {
+        case .available: return PowerPalette.mint
+        case .failed: return PowerPalette.amber
+        default: return .secondary
+        }
+    }
+
     private var launchAtLoginRow: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
@@ -536,6 +637,12 @@ public struct ContentView: View {
 
             // 开机自启动
             launchAtLoginRow
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .modifier(GlassCard(tint: nil))
+
+            // 检查更新
+            updateRow
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
                 .modifier(GlassCard(tint: nil))

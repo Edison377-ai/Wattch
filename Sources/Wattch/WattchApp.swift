@@ -40,6 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 右键菜单里需要回写勾选状态的项（风格变了 / Dock 开关变了之后菜单不会自动刷新）。
     private var dockMenuItem: NSMenuItem?
     private var styleMenuItems: [MenuBarStyle: NSMenuItem] = [:]
+    private var updateMenuItem: NSMenuItem?
     /// 面板展开时的功率刷新间隔。PSTR 源头约 1 秒更新一次，与它对齐即可。
     private static let powerRefreshInterval: TimeInterval = 1.0
     private var percentTimer: Timer?
@@ -168,6 +169,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         startPercentTimer()
+        UpdateChecker.shared.startAutoCheck()
     }
 
     /// 把内容理想尺寸同步给弹窗；宽度固定 330（内容里已定死），只跟随高度变化。
@@ -339,6 +341,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
+        let updateItem = NSMenuItem(
+            title: updateMenuTitle,
+            action: #selector(checkForUpdates),
+            keyEquivalent: ""
+        )
+        updateItem.target = self
+        menu.addItem(updateItem)
+        updateMenuItem = updateItem
+
+        menu.addItem(NSMenuItem.separator())
+
         let quitItem = NSMenuItem(title: "退出", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
@@ -354,6 +367,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item.state = (style == currentStyle) ? .on : .off
         }
         dockMenuItem?.state = DockSettings.shared.showInDock ? .on : .off
+        updateMenuItem?.title = updateMenuTitle
         // 把菜单第一项对准按钮底部，菜单自然向下展开；传入 nil 会用左上角对齐
         // 而 button.bounds.height 会把它顶到屏幕外，导致菜单被截断。
         menu.popUp(positioning: menu.items.first, at: NSPoint(x: 0, y: 0), in: button)
@@ -369,6 +383,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func toggleDockFromMenu(_ sender: NSMenuItem) {
         DockSettings.shared.showInDock.toggle()
         sender.state = DockSettings.shared.showInDock ? .on : .off
+    }
+
+    @objc private func checkForUpdates() {
+        Task { @MainActor in
+            await UpdateChecker.shared.check(interactive: true)
+        }
+    }
+
+    /// 菜单项标题随更新状态变化：有新版时直接写进菜单，不额外弹窗打扰。
+    private var updateMenuTitle: String {
+        switch UpdateChecker.shared.status {
+        case let .available(version):
+            return "安装新版本 \(version)…"
+        case .checking:
+            return "正在检查更新…"
+        case .downloading, .installing:
+            return "正在安装更新…"
+        default:
+            return "检查更新…"
+        }
     }
 
     @objc private func quitApp() {
