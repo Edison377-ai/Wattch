@@ -91,12 +91,12 @@ public enum MenuBarIconFactory {
     /// - Parameters:
     ///   - percent: 电量百分比
     ///   - tint: 着色状态；`.normal` 时输出 template 图像，跟随菜单栏深浅色。
-    ///   - charging: 是否正在充电。只有充电时才在数字旁画闪电；未接电源或接电源但没在
-    ///     充电（例如到了上限停充）时留空，否则闪电会让人误以为一直在充。
+    ///   - showsBolt: 是否在数字右侧画闪电。接上电源适配器就画——包括到了上限停充、
+    ///     系统还在收尾的阶段；只有在没接电时才留空。
     public static func batteryWithInnerNumber(
         percent: Int,
         tint: MenuBarTint,
-        charging: Bool
+        showsBolt: Bool
     ) -> NSImage {
         // 画布比上一版放大一档（27×16 → 33×18），菜单栏里更醒目。
         let size = canvasSize
@@ -109,7 +109,7 @@ public enum MenuBarIconFactory {
         // 以对应分辨率重新光栅化。固定 1x 位图在 2x 屏上是被放大绘制的，
         // 数字边缘发虚、位置还会被整像素量化，看着就像「没准在中间」。
         let image = NSImage(size: size, flipped: false) { rect in
-            drawBatteryBody(percent: percent, fill: fill, showsBolt: charging, in: rect)
+            drawBatteryBody(percent: percent, fill: fill, showsBolt: showsBolt, in: rect)
             return true
         }
         image.isTemplate = (tintColor == nil)

@@ -269,6 +269,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateMenuBar() {
         guard let button = statusItem?.button else { return }
+        // 闪电只表示「接着电源」：插上适配器就画，拔掉才消失。
+        // 之前用 effectiveCharging（真正在灌电流），到上限停充时就没有闪电，
+        // 看起来像没插上电；这里改成电源接入状态，语义更贴用户直觉。
+        let onPower = store.isOnACPower
         let charging = store.snapshot?.effectiveCharging == true
         // 颜色只看「适配器接没接上」（powerd 的即时状态），不看是否正在充电：
         // 插上充电器后要等 SMC 开始灌电流，`IsCharging` 才会翻转，那有几秒空窗。
@@ -282,7 +286,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // 充电状态也要进签名：插拔电源时电量往往没变，不带这一项图标就不会重画，
         // 闪电会一直挂在上面（之前就是这个症状）。
-        let signature = "\(style.rawValue)|\(percent)|\(tint)|\(charging)"
+        let signature = "\(style.rawValue)|\(percent)|\(tint)|\(onPower)"
         guard signature != lastMenuBarSignature else { return }
         lastMenuBarSignature = signature
 
@@ -293,7 +297,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.image = MenuBarIconFactory.batteryWithInnerNumber(
                 percent: percent,
                 tint: tint,
-                charging: charging
+                showsBolt: onPower
             )
         case .outside:
             button.title = "\(percent)%"
@@ -323,8 +327,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// 无快照（启动瞬间）时按电量给一个兜底图标；有快照时直接用快照自带的符号，避免两处分档逻辑。
+    /// 外侧样式的 SF Symbol：接电源时带闪电，与内嵌图标保持一致。
     private var batterySymbol: String {
-        store.snapshot?.batterySymbol ?? "battery.100percent"
+        if store.isOnACPower { return "battery.100percent.bolt" }
+        switch store.percent {
+        case 0..<20:  return "battery.0percent"
+        case 20..<40: return "battery.25percent"
+        case 40..<60: return "battery.50percent"
+        case 60..<80: return "battery.75percent"
+        default:      return "battery.100percent"
+        }
     }
 
     // MARK: - Status bar menu (right click)

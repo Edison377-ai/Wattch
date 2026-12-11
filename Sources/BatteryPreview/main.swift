@@ -18,7 +18,7 @@ if CommandLine.arguments.contains("--icon-big") {
     NSRect(origin: .zero, size: size).fill()
     for (index, percent) in percents.enumerated() {
         NSAppearance(named: .aqua)?.performAsCurrentDrawingAppearance {
-            let image = MenuBarIconFactory.batteryWithInnerNumber(percent: percent, tint: .normal, charging: true)
+            let image = MenuBarIconFactory.batteryWithInnerNumber(percent: percent, tint: .normal, showsBolt: true)
             image.draw(in: NSRect(
                 x: 0,
                 y: size.height - CGFloat(index + 1) * icon.height,
@@ -69,7 +69,7 @@ if CommandLine.arguments.contains("--icon-sheet") {
                 )
                 NSAppearance(named: appearanceName)?.performAsCurrentDrawingAppearance {
                     // 左半边画图标本体，右半边留空，方便对比宽度。
-                    let icon = MenuBarIconFactory.batteryWithInnerNumber(percent: percent, tint: state.1, charging: true)
+                    let icon = MenuBarIconFactory.batteryWithInnerNumber(percent: percent, tint: state.1, showsBolt: true)
                     icon.draw(in: box.insetBy(dx: 10, dy: 10))
                 }
             }
@@ -103,7 +103,7 @@ if CommandLine.arguments.contains("--icon-charge-states") {
         for (column, percent) in percents.enumerated() {
             NSAppearance(named: .aqua)?.performAsCurrentDrawingAppearance {
                 let icon = MenuBarIconFactory.batteryWithInnerNumber(
-                    percent: percent, tint: .normal, charging: charging
+                    percent: percent, tint: .normal, showsBolt: charging
                 )
                 icon.draw(in: NSRect(
                     x: CGFloat(column) * cell.width + 12,
@@ -149,7 +149,7 @@ if CommandLine.arguments.contains("--update-check") {
 if CommandLine.arguments.contains("--icon-gap") {
     let scale: CGFloat = 16
     for percent in [3, 35, 62, 88, 100] {
-        let icon = MenuBarIconFactory.batteryWithInnerNumber(percent: percent, tint: .normal, charging: true)
+        let icon = MenuBarIconFactory.batteryWithInnerNumber(percent: percent, tint: .normal, showsBolt: true)
         let pxW = Int(icon.size.width * scale)
         let pxH = Int(icon.size.height * scale)
         guard let rep = NSBitmapImageRep(
