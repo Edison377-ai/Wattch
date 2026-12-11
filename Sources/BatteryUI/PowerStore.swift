@@ -189,14 +189,21 @@ public final class PowerStore: ObservableObject {
         }
     }
 
-    /// 面板收起时只刷新电量，不做任何功耗相关采样。
+    /// 面板收起时的 5 秒心跳：刷新电量与**充电状态**，不做 SMC 功耗采样。
+    ///
+    /// 这里必须整份读一次快照，而不是只读百分比：菜单栏的闪电图标依赖
+    /// `snapshot.effectiveCharging`。`IsCharging` 是在插上电源几秒后才翻转的，
+    /// 那一刻没有任何通知，只读百分比会让 `charging` 一直停在旧值——图标始终没有闪电，
+    /// 直到打开面板触发一次完整采样才补上。完整读取约 0.2 ms，5 秒一次可以忽略。
     public func refreshPercent() {
-        if let value = BatteryReader.readPercent() {
+        if let fresh = BatteryReader.read() {
+            snapshot = fresh
+            percent = fresh.percent
+        } else if let value = BatteryReader.readPercent() {
             percent = value
-            enforceChargeLimit()
         }
-        // 面板收起时只有这条 5 秒的心跳；顺带对齐电源状态，万一漏掉了插拔回调，
-        // 图标最多晚 5 秒自我纠正，不会一直停在错误颜色。
+        enforceChargeLimit()
+        // 顺带对齐电源状态，万一漏掉了插拔回调，图标最多晚 5 秒自我纠正。
         refreshPowerSource()
     }
 

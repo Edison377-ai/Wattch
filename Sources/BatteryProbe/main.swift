@@ -32,6 +32,37 @@ if CommandLine.arguments.contains("--smc-trace") {
     exit(0)
 }
 
+// `--charging-cases`：验证「是否正在充电」的判定，重点是充电时电流小幅回落不能把闪电闪掉。
+if CommandLine.arguments.contains("--charging-cases") {
+    func snapshot(external: Bool, charging: Bool, amperage: Int) -> BatterySnapshot {
+        BatterySnapshot(
+            percent: 80, cycleCount: 100, designCapacity: 8694, fullChargeCapacity: 7405,
+            remainingCapacity: 5900, voltage: 11600, instantAmperage: amperage,
+            isCharging: charging, externalConnected: external,
+            systemLoadMilliwatts: 0, systemPowerInMilliwatts: 0,
+            batteryTelemetryMilliwatts: 0, adapterInputMilliwatts: 0,
+            adapterWatts: 0, adapterDescription: nil, minutesToEmpty: 0, minutesToFull: 0
+        )
+    }
+
+    let cases: [(String, BatterySnapshot, Bool)] = [
+        ("充电中（+1500 mA）", snapshot(external: true, charging: true, amperage: 1500), true),
+        ("充电中，电流小幅回落（-20 mA）", snapshot(external: true, charging: true, amperage: -20), true),
+        ("拔电瞬间（IsCharging 残留，-1200 mA）", snapshot(external: true, charging: true, amperage: -1200), false),
+        ("接电源但未充电（0 mA）", snapshot(external: true, charging: false, amperage: 0), false),
+        ("未接电源（IsCharging 残留）", snapshot(external: false, charging: true, amperage: 500), false),
+    ]
+
+    var failures = 0
+    for (name, value, expected) in cases {
+        let actual = value.effectiveCharging
+        if actual != expected { failures += 1 }
+        print("\(actual == expected ? "OK  " : "FAIL") \(name) → \(actual)（期望 \(expected)）")
+    }
+    print(failures == 0 ? "全部通过" : "有 \(failures) 项不符合预期")
+    exit(failures == 0 ? 0 : 1)
+}
+
 // `--raw-capacity`：把容量相关的原始键全部打印出来（顶层 + BatteryData），
 // 用于排查「某机型容量显示 0 mAh」——不同机型/系统版本给出的键并不一致。
 if CommandLine.arguments.contains("--raw-capacity") {

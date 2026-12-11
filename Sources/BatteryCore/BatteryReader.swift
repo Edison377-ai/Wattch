@@ -74,7 +74,10 @@ public struct BatterySnapshot {
     /// 拔掉电源的瞬间 `IsCharging` 常残留为 true，配合端电流方向判断才不会显示「充电中」。
     public var effectiveCharging: Bool {
         guard externalConnected else { return false }
-        if instantAmperage < 0 { return false }
+        // 拔电瞬间 `IsCharging` 会残留一两秒，靠电流方向兜底；
+        // 但充电时电流偶尔会小幅回落到 -10~-30 mA，用 0 当阈值会把闪电闪掉，
+        // 所以只在明显放电（< -50 mA）时判定为未充电。
+        if instantAmperage < -50 { return false }
         return isCharging
     }
 
