@@ -405,16 +405,31 @@ public struct ContentView: View {
         ) {
             // 「当前电量」不在这里重复：顶栏和菜单栏都已经显示百分比。
             StatCell(title: "循环次数", value: "\(snapshot?.cycleCount ?? 0) 次")
-            StatCell(title: "设计额定容量", value: "\(snapshot?.designCapacity ?? 0) mAh")
-            StatCell(title: "当前实际容量", value: "\(snapshot?.fullChargeCapacity ?? 0) mAh")
-            StatCell(title: "电池健康度", value: "\(snapshot?.healthPercent ?? 0)%")
+            StatCell(title: "设计额定容量", value: capacityText(snapshot?.designCapacity))
+            StatCell(title: "当前实际容量", value: capacityText(snapshot?.fullChargeCapacity))
+            StatCell(title: "电池健康度", value: healthText)
             StatCell(
                 title: "电池温度",
                 value: snapshot?.batteryTemperatureCelsius.map { String(format: "%.1f ℃", $0) } ?? "--",
                 tint: (snapshot?.batteryTemperatureCelsius ?? 0) >= 40 ? PowerPalette.amber : nil
             )
-            StatCell(title: "剩余容量", value: "\(snapshot?.remainingCapacity ?? 0) mAh")
+            StatCell(title: "剩余容量", value: capacityText(snapshot?.remainingCapacity))
         }
+    }
+
+    /// 容量文本。读不到时显示 `--` 而不是「0 mAh」——
+    /// 机型差异导致键缺失时，0 会被误读成「电池坏了」。
+    private func capacityText(_ value: Int?) -> String {
+        guard let value, value > 0 else { return "--" }
+        return "\(value) mAh"
+    }
+
+    /// 健康度文本。设计容量或满充容量任一缺失时不显示百分比。
+    private var healthText: String {
+        guard let snapshot, snapshot.designCapacity > 0, snapshot.fullChargeCapacity > 0 else {
+            return "--"
+        }
+        return "\(snapshot.healthPercent)%"
     }
 
     // MARK: - Dock setting

@@ -356,26 +356,6 @@ public enum BatteryReader {
             telemetryUsable ? int(key, in: telemetry) : number(key)
         }
 
-        let design = int("DesignCapacity", in: batteryData) != 0
-            ? int("DesignCapacity", in: batteryData)
-            : number("DesignCapacity")
-
-        var full = int("AppleRawMaxCapacity", in: batteryData) != 0
-            ? int("AppleRawMaxCapacity", in: batteryData)
-            : int("FullChargeCapacity", in: batteryData)
-        if full <= 0 { full = number("MaxCapacity") }
-        // Apple Silicon 上顶层 MaxCapacity 是 0~100 的百分比，不是 mAh。
-        if full < 1000 { full = 0 }
-
-        let remainingCandidate = int("AppleRawCurrentCapacity", in: batteryData) != 0
-            ? int("AppleRawCurrentCapacity", in: batteryData)
-            : int("RemainingCapacity", in: batteryData)
-        let remaining = max(0, remainingCandidate)
-
-        let percentCandidate = int("CurrentCapacity", in: batteryData) != 0
-            ? int("CurrentCapacity", in: batteryData)
-            : number("CurrentCapacity")
-
         func firstPositive(_ values: Int...) -> Int {
             for value in values where value > 0 { return value }
             return 0
@@ -384,6 +364,48 @@ public enum BatteryReader {
         func firstNonZero(_ values: Int...) -> Int {
             for value in values where value != 0 { return value }
             return 0
+        }
+
+        let percentCandidateRaw = firstNonZero(
+            int("CurrentCapacity", in: batteryData),
+            number("CurrentCapacity")
+        )
+
+        // 容量这几个键在不同机型 / 不同 macOS 版本上的有无并不一致：
+        // Apple Silicon 上 `BatteryData` 里的 `AppleRaw*` 才是 mAh，顶层 `MaxCapacity`
+        // 反而是 0~100 的百分比；而部分机器（如 MacBook Air M2 的报告）会把这些键
+        // 读成 0，界面就整栏显示「0 mAh」。所以这里按可信度逐级回退，而不是只看两个键。
+        var design = firstPositive(
+            int("DesignCapacity", in: batteryData),
+            number("DesignCapacity"),
+            int("BatteryDesignCapacity", in: batteryData)
+        )
+        // 笔记本的设计容量都在数千 mAh；小于 1000 基本是误读了别的字段（例如百分比）。
+        if design < 1000 { design = 0 }
+
+        var full = firstPositive(
+            // 实际满充容量：AppleRawMaxCapacity 最准，NominalChargeCapacity 是稳定的后备。
+            int("AppleRawMaxCapacity", in: batteryData),
+            int("NominalChargeCapacity", in: batteryData),
+            int("FullChargeCapacity", in: batteryData),
+            number("AppleRawMaxCapacity"),
+            number("NominalChargeCapacity"),
+            number("FullChargeCapacity")
+        )
+        // 顶层 MaxCapacity 在 Apple Silicon 上是百分比，只在明显是 mAh（≥1000）时才采用。
+        if full <= 0, number("MaxCapacity") >= 1000 { full = number("MaxCapacity") }
+        if full < 1000 { full = 0 }
+
+        let remainingCandidate = firstNonZero(
+            int("AppleRawCurrentCapacity", in: batteryData),
+            int("RemainingCapacity", in: batteryData),
+            number("AppleRawCurrentCapacity"),
+            number("RemainingCapacity")
+        )
+        var remaining = max(0, remainingCandidate)
+        // 兜底：剩余容量读不到但百分比正常时，用百分比 × 满充容量反推。
+        if remaining == 0, full > 0, percentCandidateRaw > 0 {
+            remaining = Int((Double(full) * Double(percentCandidateRaw) / 100).rounded())
         }
 
         // 拔电瞬间顶层属性可能读成 0，依次退回 BatteryData 里的同名值。
@@ -413,8 +435,8 @@ public enum BatteryReader {
             : number("AvgTimeToFull")
 
         // 极少数情况下 CurrentCapacity 读不到，用剩余容量 / 满充容量推算，避免闪成 0%。
-        let percent = percentCandidate > 0
-            ? percentCandidate
+        let percent = percentCandidateRaw > 0
+            ? percentCandidateRaw
             : (full > 0 ? min(100, Int((Double(remaining) / Double(full) * 100).rounded())) : 0)
 
         return BatterySnapshot(

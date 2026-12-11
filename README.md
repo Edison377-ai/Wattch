@@ -36,7 +36,7 @@
 
 ### 下载现成包（推荐）
 
-从 [Releases](https://github.com/Edison377-ai/Wattch/releases/latest) 下载 `Wattch-1.6.dmg`，双击挂载后，把 **wattch** 图标拖到右侧的「Applications」文件夹上，然后推出磁盘映像即可。
+从 [Releases](https://github.com/Edison377-ai/Wattch/releases/latest) 下载 `Wattch-1.7.dmg`，双击挂载后，把 **wattch** 图标拖到右侧的「Applications」文件夹上，然后推出磁盘映像即可。
 
 本地 ad-hoc 签名、未做苹果公证，首次打开若提示「无法验证开发者」：右键 → 打开，或执行 `xattr -cr /Applications/Wattch.app`。
 

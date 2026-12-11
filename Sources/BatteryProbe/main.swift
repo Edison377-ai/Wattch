@@ -1,4 +1,5 @@
 import Foundation
+import IOKit
 import BatteryCore
 
 // `--mcl <百分比>`：写入系统充电上限，用于诊断电源管理状态（会改真实系统设置）。
@@ -27,6 +28,65 @@ if CommandLine.arguments.contains("--smc-trace") {
         let battery = reader.readBatteryDischargeWatts().map { String(format: "%.2f", $0) } ?? "--"
         print("\(String(format: "%02d", index)) PSTR=\(system)W PDTR=\(adapter)W PPBR=\(battery)W")
         Thread.sleep(forTimeInterval: 1.0)
+    }
+    exit(0)
+}
+
+// `--raw-capacity`：把容量相关的原始键全部打印出来（顶层 + BatteryData），
+// 用于排查「某机型容量显示 0 mAh」——不同机型/系统版本给出的键并不一致。
+if CommandLine.arguments.contains("--raw-capacity") {
+    func describe(_ value: Any?) -> String {
+        guard let value else { return "nil" }
+        if let number = value as? NSNumber {
+            return "\(number) (\(String(cString: number.objCType)))"
+        }
+        return "\(value)"
+    }
+
+    let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+    guard service != 0 else {
+        print("找不到 AppleSmartBattery 服务")
+        exit(1)
+    }
+    defer { IOObjectRelease(service) }
+
+    func raw(_ key: String) -> CFTypeRef? {
+        IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue()
+    }
+
+    let batteryData = (raw("BatteryData") as? [String: Any]) ?? [:]
+    let keys = [
+        "DesignCapacity", "NominalChargeCapacity", "AppleRawMaxCapacity",
+        "FullChargeCapacity", "MaxCapacity", "AppleRawCurrentCapacity",
+        "RemainingCapacity", "CurrentCapacity", "CycleCount",
+    ]
+
+    print("=== 顶层 AppleSmartBattery ===")
+    for key in keys {
+        print("\(key.padding(toLength: 24, withPad: " ", startingAt: 0)) = \(describe(raw(key)))")
+    }
+
+    print()
+    print("=== BatteryData（\(batteryData.count) 个键）===")
+    for key in keys {
+        print("\(key.padding(toLength: 24, withPad: " ", startingAt: 0)) = \(describe(batteryData[key]))")
+    }
+
+    let capacityKeys = batteryData.keys.filter { $0.localizedCaseInsensitiveContains("Capacity") }
+    if !capacityKeys.isEmpty {
+        print()
+        print("=== BatteryData 里所有含 Capacity 的键 ===")
+        for key in capacityKeys.sorted() {
+            print("\(key.padding(toLength: 32, withPad: " ", startingAt: 0)) = \(describe(batteryData[key]))")
+        }
+    }
+
+    if let snapshot = BatteryReader.read() {
+        print()
+        print("=== App 解析结果 ===")
+        print("DESIGN=\(snapshot.designCapacity) FULL=\(snapshot.fullChargeCapacity)"
+            + " REMAIN=\(snapshot.remainingCapacity) PERCENT=\(snapshot.percent)")
     }
     exit(0)
 }
