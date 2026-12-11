@@ -18,7 +18,7 @@ if CommandLine.arguments.contains("--icon-big") {
     NSRect(origin: .zero, size: size).fill()
     for (index, percent) in percents.enumerated() {
         NSAppearance(named: .aqua)?.performAsCurrentDrawingAppearance {
-            let image = MenuBarIconFactory.batteryWithInnerNumber(percent: percent, tint: .normal)
+            let image = MenuBarIconFactory.batteryWithInnerNumber(percent: percent, tint: .normal, charging: true)
             image.draw(in: NSRect(
                 x: 0,
                 y: size.height - CGFloat(index + 1) * icon.height,
@@ -69,7 +69,7 @@ if CommandLine.arguments.contains("--icon-sheet") {
                 )
                 NSAppearance(named: appearanceName)?.performAsCurrentDrawingAppearance {
                     // 左半边画图标本体，右半边留空，方便对比宽度。
-                    let icon = MenuBarIconFactory.batteryWithInnerNumber(percent: percent, tint: state.1)
+                    let icon = MenuBarIconFactory.batteryWithInnerNumber(percent: percent, tint: state.1, charging: true)
                     icon.draw(in: box.insetBy(dx: 10, dy: 10))
                 }
             }
@@ -85,6 +85,42 @@ if CommandLine.arguments.contains("--icon-sheet") {
     }
     try? png.write(to: URL(fileURLWithPath: "/tmp/wattch_icons.png"))
     print("WROTE /tmp/wattch_icons.png")
+    exit(0)
+}
+
+// `--icon-charge-states`：上排「充电中」（带闪电）、下排「未充电」（无闪电），
+// 用于确认闪电只在充电时出现，且去掉闪电后数字仍然居中。
+if CommandLine.arguments.contains("--icon-charge-states") {
+    let percents = [100, 88, 62, 12]
+    let scale: CGFloat = 8
+    let cell = NSSize(width: 40 * scale, height: 22 * scale)
+    let size = NSSize(width: cell.width * CGFloat(percents.count), height: cell.height * 2)
+    let sheet = NSImage(size: size)
+    sheet.lockFocus()
+    NSColor.white.setFill()
+    NSRect(origin: .zero, size: size).fill()
+    for (row, charging) in [true, false].enumerated() {
+        for (column, percent) in percents.enumerated() {
+            NSAppearance(named: .aqua)?.performAsCurrentDrawingAppearance {
+                let icon = MenuBarIconFactory.batteryWithInnerNumber(
+                    percent: percent, tint: .normal, charging: charging
+                )
+                icon.draw(in: NSRect(
+                    x: CGFloat(column) * cell.width + 12,
+                    y: size.height - CGFloat(row + 1) * cell.height + 12,
+                    width: icon.size.width * scale,
+                    height: icon.size.height * scale
+                ))
+            }
+        }
+    }
+    sheet.unlockFocus()
+    if let tiff = sheet.tiffRepresentation,
+       let rep = NSBitmapImageRep(data: tiff),
+       let png = rep.representation(using: .png, properties: [:]) {
+        try? png.write(to: URL(fileURLWithPath: "/tmp/wattch_charge_states.png"))
+        print("WROTE /tmp/wattch_charge_states.png")
+    }
     exit(0)
 }
 
@@ -113,7 +149,7 @@ if CommandLine.arguments.contains("--update-check") {
 if CommandLine.arguments.contains("--icon-gap") {
     let scale: CGFloat = 16
     for percent in [3, 35, 62, 88, 100] {
-        let icon = MenuBarIconFactory.batteryWithInnerNumber(percent: percent, tint: .normal)
+        let icon = MenuBarIconFactory.batteryWithInnerNumber(percent: percent, tint: .normal, charging: true)
         let pxW = Int(icon.size.width * scale)
         let pxH = Int(icon.size.height * scale)
         guard let rep = NSBitmapImageRep(
@@ -216,6 +252,8 @@ if CommandLine.arguments.contains("--store-trace") {
 /// 用法：直接运行，等待约 1.5 秒后自动截图到 /tmp/batterypower_preview.png 并退出。
 final class PreviewDelegate: NSObject, NSApplicationDelegate {
     private var window: NSWindow?
+    /// 基准测试模式下保留窗口引用，供每秒重新置前。
+    var benchWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let store = PowerStore()
@@ -249,6 +287,41 @@ final class PreviewDelegate: NSObject, NSApplicationDelegate {
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         window = win
+        benchWindow = win
+
+        // `BP_BENCH_SECONDS`：把窗口留在前台若干秒，并每秒注入一次抖动的功率数据，
+        // 复现「面板展开 + 数字每秒刷新」的真实负载，便于用 sample / CPU 采样定位热点。
+        if let bench = ProcessInfo.processInfo.environment["BP_BENCH_SECONDS"].flatMap(Double.init) {
+            // 真实面板展开时 PanelVisibility 为 true，装饰动画才会跑；这里对齐这个前提，
+            // 否则量到的是「动画暂停」的值，无法反映用户看到的开销。
+            PanelVisibility.shared.setVisible(true)
+            // `BP_BENCH_STATIC=1` 时不注入新数据，用来单独量「装饰动画」本身的成本。
+            let staticBench = ProcessInfo.processInfo.environment["BP_BENCH_STATIC"] != nil
+            var tick = 0.0
+            let timer = Timer(timeInterval: 1.0, repeats: true) { _ in
+                guard !staticBench else { return }
+                tick += 0.9
+                let watts = 20 + 4 * sin(tick)
+                MainActor.assumeIsolated {
+                    store.applyPreviewSnapshot(delegate.benchSnapshot(watts: watts))
+                    // 基准测试期间若被别的 App 抢走焦点，动画会被暂停，量出来的值会失真；
+                    // 每秒把窗口重新置前一次，并打印可观测的状态，方便核对测量条件。
+                    // 只在前两秒抢一次焦点：每秒都调用会反复触发整窗重排，
+                    // 把测量噪声算进被测代码。
+                    if tick < 2 {
+                        NSApp.activate(ignoringOtherApps: true)
+                        delegate.benchWindow?.makeKeyAndOrderFront(nil)
+                    }
+                    print("BENCH active=\(NSApp.isActive) key=\(delegate.benchWindow?.isKeyWindow ?? false)")
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(bench * 1_000_000_000))
+                exit(0)
+            }
+            return
+        }
 
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -269,6 +342,19 @@ final class PreviewDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// 基准测试用的假数据：功率随参数变化，触发平滑与进度条的动画路径。
+    func benchSnapshot(watts: Double) -> BatterySnapshot {
+        BatterySnapshot(
+            percent: 62, cycleCount: 103, designCapacity: 8694, fullChargeCapacity: 7868,
+            remainingCapacity: 4880, voltage: 12000, instantAmperage: -1830,
+            isCharging: false, externalConnected: false,
+            systemLoadMilliwatts: Int(watts * 1000), systemPowerInMilliwatts: 0,
+            batteryTelemetryMilliwatts: Int(-watts * 1000), adapterInputMilliwatts: 0,
+            adapterWatts: 0, adapterDescription: nil, minutesToEmpty: 210, minutesToFull: 65535,
+            batteryTemperatureCelsius: 29.4
+        )
+    }
+
     /// 构造指定场景的假数据，用于验证不同供电状态下的布局。
     private func makeSnapshot(_ scenario: String) -> BatterySnapshot {
         switch scenario {
@@ -282,6 +368,17 @@ final class PreviewDelegate: NSObject, NSApplicationDelegate {
                 batteryTelemetryMilliwatts: -15_000, adapterInputMilliwatts: 30_000,
                 adapterWatts: 30, adapterDescription: "Preview", minutesToEmpty: 180, minutesToFull: 65535,
                 batteryTemperatureCelsius: 33.6
+            )
+        case "charging":
+            // 正常充电：适配器 40 W，系统用 22 W，其余 18 W 充进电池。
+            return BatterySnapshot(
+                percent: 76, cycleCount: 103, designCapacity: 8694, fullChargeCapacity: 7868,
+                remainingCapacity: 5980, voltage: 12000, instantAmperage: 1500,
+                isCharging: true, externalConnected: true,
+                systemLoadMilliwatts: 22_000, systemPowerInMilliwatts: 40_000,
+                batteryTelemetryMilliwatts: 18_000, adapterInputMilliwatts: 40_000,
+                adapterWatts: 65, adapterDescription: "Preview", minutesToEmpty: 65535, minutesToFull: 45,
+                batteryTemperatureCelsius: 32.0
             )
         case "holding":
             // 接着电源但没在充电（刚到上限，或刚调高上限还没开始充）。

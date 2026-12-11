@@ -31,6 +31,53 @@ if CommandLine.arguments.contains("--smc-trace") {
     exit(0)
 }
 
+// `--read-bench`：量测一次完整采样里，注册表查找与各个属性的读取耗时。
+if CommandLine.arguments.contains("--read-bench") {
+    func now() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000 }
+    let iterations = 100
+
+    var start = now()
+    for _ in 0..<iterations {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+        if service != 0 { IOObjectRelease(service) }
+    }
+    print(String(format: "注册表查找           %7.3f ms/次", (now() - start) / Double(iterations)))
+
+    let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+    let keys = [
+        "PowerTelemetryData", "BatteryData", "PowerDistribution", "AdapterDetails",
+        "InstantAmperage", "Voltage", "CurrentCapacity", "IsCharging",
+        "ExternalConnected", "Temperature", "DesignCapacity",
+    ]
+    for key in keys {
+        start = now()
+        for _ in 0..<iterations {
+            _ = IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?
+                .takeRetainedValue()
+        }
+        print(String(format: "%-20@ %7.3f ms/次", key as NSString, (now() - start) / Double(iterations)))
+    }
+    IOObjectRelease(service)
+
+    start = now()
+    for _ in 0..<iterations { _ = BatteryReader.read() }
+    print(String(format: "BatteryReader.read() %7.3f ms/次", (now() - start) / Double(iterations)))
+
+    let smc = SMCSystemPowerReader()
+    start = now()
+    for _ in 0..<iterations { _ = smc.readPowerSample() }
+    print(String(format: "SMC readPowerSample  %7.3f ms/次", (now() - start) / Double(iterations)))
+
+    start = now()
+    for _ in 0..<iterations { _ = PowerSourceProbe.isOnAC() }
+    print(String(format: "PowerSourceProbe     %7.3f ms/次", (now() - start) / Double(iterations)))
+
+    start = now()
+    for _ in 0..<iterations { _ = ChargeLimitController.shared.currentLimit() }
+    print(String(format: "ChargeLimit.current  %7.3f ms/次", (now() - start) / Double(iterations)))
+    exit(0)
+}
+
 // `--power-cases`：验证电池净功率判定，重点是「接电源但未充电」时不能把 PPBR 残值当成输出。
 if CommandLine.arguments.contains("--power-cases") {
     var failures = 0

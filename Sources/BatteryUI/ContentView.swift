@@ -24,11 +24,9 @@ private struct GlassPanel<Content: View>: View {
 
     var body: some View {
         if #available(macOS 26.0, *) {
-            GlassEffectContainer(spacing: 12) {
-                content
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12))
-            }
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background { GlassBackdrop(tint: nil, cornerRadius: 12) }
         } else {
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -44,12 +42,35 @@ private struct GlassCard: ViewModifier {
 
     func body(content: Content) -> some View {
         if #available(macOS 26.0, *) {
-            let glass = Glass.regular.tint(tint)
-            content.glassEffect(glass, in: RoundedRectangle(cornerRadius: 16))
+            content.background { GlassBackdrop(tint: tint, cornerRadius: 16) }
         } else {
             content
                 .background(RoundedRectangle(cornerRadius: 16).fill(tint ?? Color.secondary.opacity(0.08)))
                 .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.secondary.opacity(0.15), lineWidth: 1))
+        }
+    }
+}
+
+
+/// 独立的玻璃背景层。
+///
+/// 关键点：玻璃必须挂在 `.background` 上，而不是直接作用于内容（`content.glassEffect(...)`）。
+/// 后者的 `content` 每秒都会变，SwiftUI 于是每秒重建一次玻璃节点，而液态玻璃的合成
+/// （采样桌面、模糊、折射）是重活——实测面板展开时单核被吃掉 16%。
+/// 背景层的入参只有 tint 与圆角，常年不变，可以稳定复用已合成的图层。
+private struct GlassBackdrop: View, Equatable {
+    let tint: Color?
+    let cornerRadius: CGFloat
+
+    var body: some View {
+        if #available(macOS 26.0, *) {
+            Color.clear.glassEffect(
+                .regular.tint(tint),
+                in: RoundedRectangle(cornerRadius: cornerRadius)
+            )
+        } else {
+            RoundedRectangle(cornerRadius: cornerRadius)
+                .fill(tint ?? Color.secondary.opacity(0.08))
         }
     }
 }
@@ -204,9 +225,13 @@ public struct ContentView: View {
             if (displayed?.batteryDischargingWatts ?? 0) > 1 {
                 return "已接电源 · 电池补电"
             }
-            return s.percent < store.chargeLimit
-                ? "已接电源 · 等待开始充电"
-                : "已接电源 · 未充电"
+            // 接近上限时系统会暂停充电，直到掉到上限以下约 5 个百分点才恢复。
+            // 这段「保持带」里若还说「等待开始充电」，会让人以为卡住了，
+            // 配合「充入电池 0.0 W」看着就像故障，所以如实说明停在限位。
+            if s.percent > store.chargeLimit - 5 {
+                return "已接电源 · 已达上限，暂停充电"
+            }
+            return "已接电源 · 等待开始充电"
         }
         return s.minutesToEmpty < 65535 && s.minutesToEmpty > 0
             ? "电池供电 · 约 \(s.minutesToEmpty) 分钟剩余"
@@ -399,13 +424,8 @@ public struct ContentView: View {
             Image(systemName: "dock.rectangle")
                 .font(.system(size: 13))
                 .foregroundStyle(PowerPalette.mint)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Dock 栏图标")
-                    .font(.caption)
-                Text("关闭后仅保留菜单栏图标")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
+            Text("Dock 栏图标")
+                .font(.callout)
             Spacer()
             CapsuleToggle(
                 isOn: $dockSettings.showInDock,
@@ -424,13 +444,8 @@ public struct ContentView: View {
                 Image(systemName: "arrow.triangle.2.circlepath")
                     .font(.system(size: 13))
                     .foregroundStyle(PowerPalette.mint)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("自动检查更新")
-                        .font(.caption)
-                    Text("每天检查一次 GitHub Release")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
+                Text("自动检查更新")
+                    .font(.callout)
                 Spacer()
                 CapsuleToggle(
                     isOn: Binding(
@@ -507,13 +522,8 @@ public struct ContentView: View {
                 Image(systemName: "power")
                     .font(.system(size: 13))
                     .foregroundStyle(PowerPalette.mint)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("开机自启动")
-                        .font(.caption)
-                    Text("登录后自动在菜单栏运行")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
+                Text("开机自启动")
+                    .font(.callout)
                 Spacer()
                 CapsuleToggle(
                     isOn: Binding(
@@ -712,7 +722,8 @@ public struct ContentView: View {
 
 /// 功率流向：左边是「输入来源」，右边是「去向 / 消耗」。
 ///
-/// - 充电器功率足以覆盖系统负载时：左侧只有「充电器功率」，右侧拆成「系统使用」+「充入电池」。
+/// - 充电器功率足以覆盖系统负载时：左侧只有「充电器功率」，右侧「系统使用」；
+///   确实有功率流进电池时，才多出一行「充入电池」（0 W 不显示，避免看着像故障）。
 /// - 充电器功率不足（电池同时在放电）或未接电源时：左侧上下排列「充电器功率」与「电池输出」，
 ///   右侧只显示一栏「系统功耗」（即系统实时总消耗）。
 private struct PowerFlowView: View {
@@ -726,8 +737,12 @@ private struct PowerFlowView: View {
 
     private var hasCharger: Bool { externalConnected && chargerTotalWatts > 0.05 }
     private var batteryAssists: Bool { batteryDischargingWatts > 0.05 }
-    /// 充电器是否独自承担了全部系统负载（此时才有「充入电池」这一档）。
+    /// 充电器是否独自承担了全部系统负载。
     private var chargerCoversSystem: Bool { hasCharger && !batteryAssists }
+
+    /// 是否真的有功率流进电池。低于 0.5 W 视为没有充电（读表噪声与平滑过渡都在这以下），
+    /// 此时不显示「充入电池」这一行 —— 挂一个 0.0 W 只会让人以为算错了。
+    private var isChargingBattery: Bool { hasCharger && batteryChargingWatts > 0.5 }
 
     private var splitSum: Double { max(chargerSystemWatts, 0) + max(batteryChargingWatts, 0) }
 
@@ -760,12 +775,14 @@ private struct PowerFlowView: View {
                         color: PowerPalette.violet,
                         ratio: splitSum > 0.01 ? chargerSystemWatts / splitSum : 0
                     )
-                    flowRow(
-                        title: "充入电池",
-                        watts: batteryChargingWatts,
-                        color: PowerPalette.mint,
-                        ratio: splitSum > 0.01 ? batteryChargingWatts / splitSum : 0
-                    )
+                    if isChargingBattery {
+                        flowRow(
+                            title: "充入电池",
+                            watts: batteryChargingWatts,
+                            color: PowerPalette.mint,
+                            ratio: splitSum > 0.01 ? batteryChargingWatts / splitSum : 0
+                        )
+                    }
                 } else {
                     flowRow(
                         title: "系统功耗",
@@ -783,10 +800,15 @@ private struct PowerFlowView: View {
 
     private var accessibilityText: String {
         if chargerCoversSystem {
-            return String(
-                format: "充电器功率 %.1f W，其中系统使用 %.1f W，充入电池 %.1f W",
-                chargerTotalWatts, chargerSystemWatts, batteryChargingWatts
-            )
+            return isChargingBattery
+                ? String(
+                    format: "充电器功率 %.1f W，其中系统使用 %.1f W，充入电池 %.1f W",
+                    chargerTotalWatts, chargerSystemWatts, batteryChargingWatts
+                )
+                : String(
+                    format: "充电器功率 %.1f W，系统使用 %.1f W，电池未充电",
+                    chargerTotalWatts, chargerSystemWatts
+                )
         }
         if hasCharger {
             return String(
@@ -888,67 +910,269 @@ private struct PowerFlowView: View {
 }
 
 /// 中间的「流向」指示：三重箭头由左向右依次点亮，直观表达功率从来源流向去向。
-private struct FlowChevrons: View {
+///
+/// 动画交给 Core Animation。早期用 `TimelineView(.animation)` 每帧重算透明度与缩放，
+/// 面板展开时主线程每秒被唤醒十几次，实测稳定占掉单核 2%（面板打开期间一直如此）；
+/// 改成图层补间后，插值由渲染进程完成，主线程只在开关状态变化时参与一次。
+private struct FlowChevrons: NSViewRepresentable {
     let isActive: Bool
     @Environment(\.controlActiveState) private var controlActiveState
 
-    var body: some View {
-        // 箭头一个周期约 3.3 秒，12fps 已经足够顺滑；比 30fps 少 60% 的唤醒。
-        TimelineView(.animation(
-            minimumInterval: 1.0 / 12,
-            paused: !isActive || controlActiveState == .inactive
-        )) { timeline in
-            let t = timeline.date.timeIntervalSinceReferenceDate
-            HStack(spacing: 1) {
-                ForEach(0..<3, id: \.self) { index in
-                    // 每个箭头错开 1/3 周期，形成向右流动的波。
-                    // 0.3 表示约 3.3 秒一个完整周期，进一步降低闪烁感。
-                    let phase = (t * 0.3 - Double(index) / 3.0)
-                        .truncatingRemainder(dividingBy: 1.0)
-                    let wave = max(0, 1 - abs(phase - 0.5) * 3.2)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(
-                            LinearGradient(
-                                colors: [PowerPalette.mint, PowerPalette.violet],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            )
-                        )
-                        .opacity(0.28 + 0.72 * wave)
-                        .scaleEffect(0.92 + 0.12 * wave)
-                }
-            }
-        }
-        .frame(width: 30)
-        .accessibilityHidden(true)
+    private var running: Bool { isActive && controlActiveState != .inactive }
+
+    func makeNSView(context: Context) -> ChevronFlowView {
+        let view = ChevronFlowView()
+        view.setRunning(running)
+        return view
+    }
+
+    func updateNSView(_ view: ChevronFlowView, context: Context) {
+        view.setRunning(running)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ChevronFlowView, context: Context) -> CGSize? {
+        CGSize(width: 30, height: 13)
     }
 }
 
-private struct PulsingDot: View {
+/// 三个带渐变的箭头图层，靠 `CAKeyframeAnimation` 的 `beginTime` 错开相位形成向右的波。
+final class ChevronFlowView: NSView {
+    private static let chevronSize = CGSize(width: 6.4, height: 9)
+    private static let spacing: CGFloat = 1
+    /// 一个完整循环 3.3 秒；三个箭头各错开 1/3 周期，观感与原实现一致。
+    private static let cycle: CFTimeInterval = 3.3
+    private static let phaseGap: CFTimeInterval = cycle / 3
+
+    private var chevrons: [CAGradientLayer] = []
+    private var running = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        buildLayers()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: 30, height: 13) }
+
+    /// 纯装饰，不参与命中测试，避免挡住面板里的点击。
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    private func buildLayers() {
+        let colors = [NSColor(PowerPalette.mint).cgColor, NSColor(PowerPalette.violet).cgColor]
+        for _ in 0..<3 {
+            let gradient = CAGradientLayer()
+            gradient.colors = colors
+            gradient.startPoint = CGPoint(x: 0, y: 0.5)
+            gradient.endPoint = CGPoint(x: 1, y: 0.5)
+            gradient.opacity = 0.28
+
+            let mask = CAShapeLayer()
+            mask.fillColor = nil
+            mask.strokeColor = NSColor.black.cgColor
+            mask.lineWidth = 2
+            mask.lineCap = .round
+            mask.lineJoin = .round
+            mask.path = Self.chevronPath(in: CGRect(origin: .zero, size: Self.chevronSize))
+            gradient.mask = mask
+
+            layer?.addSublayer(gradient)
+            chevrons.append(gradient)
+        }
+    }
+
+    /// 折线箭头；坐标按目标尺寸归一化后直接画，避免依赖 SF Symbol 的位图。
+    private static func chevronPath(in rect: CGRect) -> CGPath {
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: rect.minX + 1, y: rect.maxY - 1))
+        path.addLine(to: CGPoint(x: rect.maxX - 1, y: rect.midY))
+        path.addLine(to: CGPoint(x: rect.minX + 1, y: rect.minY + 1))
+        return path
+    }
+
+    override func layout() {
+        super.layout()
+        let size = Self.chevronSize
+        let totalWidth = size.width * 3 + Self.spacing * 2
+        var x = (bounds.width - totalWidth) / 2
+        let y = (bounds.height - size.height) / 2
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for gradient in chevrons {
+            gradient.frame = CGRect(x: x, y: y, width: size.width, height: size.height)
+            (gradient.mask as? CAShapeLayer)?.frame = CGRect(origin: .zero, size: size)
+            x += size.width + Self.spacing
+        }
+        CATransaction.commit()
+    }
+
+    func setRunning(_ running: Bool) {
+        guard running != self.running else { return }
+        self.running = running
+        if running {
+            startAnimating()
+        } else {
+            stopAnimating()
+        }
+    }
+
+    private func startAnimating() {
+        let now = CACurrentMediaTime()
+        for (index, gradient) in chevrons.enumerated() {
+            gradient.removeAllAnimations()
+            let begin = now + Double(index) * Self.phaseGap
+
+            let fade = CAKeyframeAnimation(keyPath: "opacity")
+            fade.values = [0.28, 1.0, 0.28]
+            fade.keyTimes = [0, 0.5, 1]
+            fade.duration = Self.cycle
+            fade.repeatCount = .infinity
+            fade.beginTime = begin
+            fade.isRemovedOnCompletion = false
+            gradient.add(fade, forKey: "flow.fade")
+
+            let scale = CAKeyframeAnimation(keyPath: "transform.scale")
+            scale.values = [0.92, 1.04, 0.92]
+            scale.keyTimes = [0, 0.5, 1]
+            scale.duration = Self.cycle
+            scale.repeatCount = .infinity
+            scale.beginTime = begin
+            scale.isRemovedOnCompletion = false
+            gradient.add(scale, forKey: "flow.scale")
+        }
+    }
+
+    private func stopAnimating() {
+        for gradient in chevrons {
+            gradient.removeAllAnimations()
+            gradient.opacity = 0.28
+            gradient.transform = CATransform3DIdentity
+        }
+    }
+}
+
+/// 呼吸圆点：同样交给 Core Animation，面板展开时不再逐帧重算。
+private struct PulsingDot: NSViewRepresentable {
     let color: Color
     let isActive: Bool
     @Environment(\.controlActiveState) private var controlActiveState
 
-    var body: some View {
-        // 呼吸动画变化很慢，12fps 足够；窗口不活跃时暂停，避免后台空转。
-        TimelineView(.animation(
-            minimumInterval: 1.0 / 12,
-            paused: !isActive || controlActiveState == .inactive
-        )) { timeline in
-            let t = timeline.date.timeIntervalSinceReferenceDate
-            let wave = CGFloat(sin(t * 3.2))
-            Circle()
-                .fill(color)
-                .frame(width: 6, height: 6)
-                .overlay(
-                    Circle()
-                        .stroke(color.opacity(0.45), lineWidth: 1)
-                        .scaleEffect(1.6 + wave * 0.35)
-                )
-                .scaleEffect(0.96 + wave * 0.04)
+    private var running: Bool { isActive && controlActiveState != .inactive }
+
+    func makeNSView(context: Context) -> PulsingDotView {
+        let view = PulsingDotView(color: NSColor(color))
+        view.setRunning(running)
+        return view
+    }
+
+    func updateNSView(_ view: PulsingDotView, context: Context) {
+        view.setColor(NSColor(color))
+        view.setRunning(running)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: PulsingDotView, context: Context) -> CGSize? {
+        CGSize(width: 12, height: 12)
+    }
+}
+
+final class PulsingDotView: NSView {
+    private static let dotSize: CGFloat = 6
+    private static let breath: CFTimeInterval = 0.98
+
+    private let core = CAShapeLayer()
+    private let ring = CAShapeLayer()
+    private var running = false
+    private var dotColor: NSColor
+
+    init(color: NSColor) {
+        dotColor = color
+        super.init(frame: .zero)
+        wantsLayer = true
+        buildLayers()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: 12, height: 12) }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    private func buildLayers() {
+        let size = Self.dotSize
+        let circle = CGPath(
+            ellipseIn: CGRect(x: 0, y: 0, width: size, height: size),
+            transform: nil
+        )
+
+        core.path = circle
+        core.fillColor = dotColor.cgColor
+        layer?.addSublayer(core)
+
+        // 外圈是同一路径的描边，靠缩放做呼吸；线宽固定 1pt。
+        ring.path = circle
+        ring.fillColor = nil
+        ring.strokeColor = dotColor.withAlphaComponent(0.45).cgColor
+        ring.lineWidth = 1
+        layer?.addSublayer(ring)
+
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        let size = Self.dotSize
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for shape in [core, ring] {
+            shape.bounds = CGRect(x: 0, y: 0, width: size, height: size)
+            shape.position = CGPoint(x: bounds.midX, y: bounds.midY)
         }
-        .frame(width: 12, height: 12)
+        CATransaction.commit()
+    }
+
+    func setColor(_ color: NSColor) {
+        guard color != dotColor else { return }
+        dotColor = color
+        core.fillColor = color.cgColor
+        ring.strokeColor = color.withAlphaComponent(0.45).cgColor
+    }
+
+    func setRunning(_ running: Bool) {
+        guard running != self.running else { return }
+        self.running = running
+        if running {
+            startAnimating()
+        } else {
+            core.removeAllAnimations()
+            ring.removeAllAnimations()
+            core.transform = CATransform3DIdentity
+            ring.transform = CATransform3DIdentity
+        }
+    }
+
+    private func startAnimating() {
+        core.removeAllAnimations()
+        ring.removeAllAnimations()
+
+        let coreScale = CABasicAnimation(keyPath: "transform.scale")
+        coreScale.fromValue = 0.92
+        coreScale.toValue = 1.0
+        coreScale.duration = Self.breath
+        coreScale.autoreverses = true
+        coreScale.repeatCount = .infinity
+        core.add(coreScale, forKey: "breath")
+
+        let ringScale = CABasicAnimation(keyPath: "transform.scale")
+        ringScale.fromValue = 1.25
+        ringScale.toValue = 1.95
+        ringScale.duration = Self.breath
+        ringScale.autoreverses = true
+        ringScale.repeatCount = .infinity
+        ring.add(ringScale, forKey: "breath")
     }
 }
 

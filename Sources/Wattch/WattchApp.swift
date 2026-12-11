@@ -170,6 +170,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         startPercentTimer()
         UpdateChecker.shared.startAutoCheck()
+
+        // 仅供本地量测：`WATTCH_OPEN_PANEL=1` 启动后自动展开面板，
+        // 这样可以用 ps / sample 对比「面板收起 vs 展开」两态的 CPU 占用。
+        if ProcessInfo.processInfo.environment["WATTCH_OPEN_PANEL"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                self?.showPopover()
+            }
+        }
     }
 
     /// 把内容理想尺寸同步给弹窗；宽度固定 330（内容里已定死），只跟随高度变化。
@@ -207,6 +215,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 面板展开期间由 1 秒定时器负责采样，5 秒定时器可以停掉，避免重复读 IOKit。
         stopPercentTimer()
         startPowerTimer()
+        // 量测/截图时（WATTCH_OPEN_PANEL）把面板钉住，否则失焦就会自动收起，量不到真实开销。
+        if ProcessInfo.processInfo.environment["WATTCH_OPEN_PANEL"] != nil {
+            popover.behavior = .applicationDefined
+        }
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
     }
 
@@ -268,7 +280,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let percent = store.percent
         let style = MenuBarPreferences.shared.style
 
-        let signature = "\(style.rawValue)|\(percent)|\(tint)"
+        // 充电状态也要进签名：插拔电源时电量往往没变，不带这一项图标就不会重画，
+        // 闪电会一直挂在上面（之前就是这个症状）。
+        let signature = "\(style.rawValue)|\(percent)|\(tint)|\(charging)"
         guard signature != lastMenuBarSignature else { return }
         lastMenuBarSignature = signature
 
@@ -276,7 +290,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .inside:
             button.title = ""
             button.attributedTitle = NSAttributedString(string: "")
-            button.image = MenuBarIconFactory.batteryWithInnerNumber(percent: percent, tint: tint)
+            button.image = MenuBarIconFactory.batteryWithInnerNumber(
+                percent: percent,
+                tint: tint,
+                charging: charging
+            )
         case .outside:
             button.title = "\(percent)%"
             button.attributedTitle = NSAttributedString(string: "\(percent)%")

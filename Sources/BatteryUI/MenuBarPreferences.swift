@@ -91,7 +91,13 @@ public enum MenuBarIconFactory {
     /// - Parameters:
     ///   - percent: 电量百分比
     ///   - tint: 着色状态；`.normal` 时输出 template 图像，跟随菜单栏深浅色。
-    public static func batteryWithInnerNumber(percent: Int, tint: MenuBarTint) -> NSImage {
+    ///   - charging: 是否正在充电。只有充电时才在数字旁画闪电；未接电源或接电源但没在
+    ///     充电（例如到了上限停充）时留空，否则闪电会让人误以为一直在充。
+    public static func batteryWithInnerNumber(
+        percent: Int,
+        tint: MenuBarTint,
+        charging: Bool
+    ) -> NSImage {
         // 画布比上一版放大一档（27×16 → 33×18），菜单栏里更醒目。
         let size = canvasSize
         // 电量告急时跟系统一样转红，其余仍按电源/省电状态着色。
@@ -103,7 +109,7 @@ public enum MenuBarIconFactory {
         // 以对应分辨率重新光栅化。固定 1x 位图在 2x 屏上是被放大绘制的，
         // 数字边缘发虚、位置还会被整像素量化，看着就像「没准在中间」。
         let image = NSImage(size: size, flipped: false) { rect in
-            drawBatteryBody(percent: percent, fill: fill, in: rect)
+            drawBatteryBody(percent: percent, fill: fill, showsBolt: charging, in: rect)
             return true
         }
         image.isTemplate = (tintColor == nil)
@@ -151,7 +157,12 @@ public enum MenuBarIconFactory {
     /// 形态对齐系统菜单栏电池（像素实测）：**没有描边**，整体就是一根圆角进度条，
     /// 分两层——底层「轨道」用同色低透明度铺满，上层「电量」用实色按比例覆盖；
     /// 数字与闪电从两层里一起镂空，所以始终呈现为菜单栏底色。
-    private static func drawBatteryBody(percent: Int, fill: NSColor, in rect: NSRect) {
+    private static func drawBatteryBody(
+        percent: Int,
+        fill: NSColor,
+        showsBolt: Bool,
+        in rect: NSRect
+    ) {
         // 以 33×18 为基准坐标，按传入矩形缩放，保证任意倍率下比例一致。
         let sx = rect.width / canvasSize.width
         let sy = rect.height / canvasSize.height
@@ -201,7 +212,7 @@ public enum MenuBarIconFactory {
         // 数字与闪电从两层里一起打孔：与系统一致，读数呈现为菜单栏底色。
         context.saveGState()
         context.setBlendMode(.destinationOut)
-        drawContent(percent: clamped, context: context)
+        drawContent(percent: clamped, showsBolt: showsBolt, context: context)
         context.restoreGState()
 
         context.restoreGState()
@@ -211,7 +222,7 @@ public enum MenuBarIconFactory {
     ///
     /// 垂直方向按**字形墨迹框**居中：墨迹上沿到电池顶边、下沿到底边的距离由同一份
     /// 计算得出，因此两者恒等，不再靠手调偏移量去「看起来居中」。
-    private static func layoutContent(percent: Int) -> ContentLayout {
+    private static func layoutContent(percent: Int, showsBolt: Bool) -> ContentLayout {
         let text = "\(percent)"
         func makeLine(size: CGFloat) -> CTLine {
             let attributes: [NSAttributedString.Key: Any] = [
@@ -221,8 +232,10 @@ public enum MenuBarIconFactory {
         }
 
         var size = numberFontSize
-        let boltWidth = min(boltSize.width, size * 0.40)
-        let maxTextWidth = bodyRect.width - boltWidth - contentGap - 3.4
+        // 不画闪电时，数字可以占满整个内腔，不必为闪电预留宽度。
+        let boltWidth = showsBolt ? min(boltSize.width, size * 0.40) : 0
+        let boltGap = showsBolt ? contentGap : 0
+        let maxTextWidth = bodyRect.width - boltWidth - boltGap - 3.4
 
         var line = makeLine(size: size)
         var ink = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
@@ -233,8 +246,8 @@ public enum MenuBarIconFactory {
         }
 
         let boltHeight = min(boltSize.height, size * 0.66)
-        let finalBoltWidth = min(boltSize.width, size * 0.40)
-        let groupWidth = ink.width + contentGap + finalBoltWidth
+        let finalBoltWidth = showsBolt ? min(boltSize.width, size * 0.40) : 0
+        let groupWidth = ink.width + boltGap + finalBoltWidth
         let startX = bodyRect.midX - groupWidth / 2
 
         // 数字墨迹框的中心对准电池中线；基线由此反推，顶隙与底隙因此严格相等。
@@ -246,18 +259,20 @@ public enum MenuBarIconFactory {
             ink: ink,
             baselineY: baselineY,
             textX: startX - ink.minX,
-            boltRect: NSRect(
-                x: startX + ink.width + contentGap,
-                y: bodyRect.midY - boltHeight / 2,
-                width: finalBoltWidth,
-                height: boltHeight
-            )
+            boltRect: showsBolt
+                ? NSRect(
+                    x: startX + ink.width + contentGap,
+                    y: bodyRect.midY - boltHeight / 2,
+                    width: finalBoltWidth,
+                    height: boltHeight
+                )
+                : .zero
         )
     }
 
     /// 用法：`MenuBarIconFactory.contentMetrics(percent:)`，返回顶隙与底隙。
-    public static func contentMetrics(percent: Int) -> ContentMetrics {
-        let layout = layoutContent(percent: min(max(percent, 0), 100))
+    public static func contentMetrics(percent: Int, showsBolt: Bool = true) -> ContentMetrics {
+        let layout = layoutContent(percent: min(max(percent, 0), 100), showsBolt: showsBolt)
         return ContentMetrics(
             fontSize: layout.fontSize,
             topGap: bodyRect.maxY - (layout.baselineY + layout.ink.maxY),
@@ -266,11 +281,13 @@ public enum MenuBarIconFactory {
     }
 
     /// 把数字与闪电画到电池中间。
-    private static func drawContent(percent: Int, context: CGContext) {
-        let layout = layoutContent(percent: percent)
+    private static func drawContent(percent: Int, showsBolt: Bool, context: CGContext) {
+        let layout = layoutContent(percent: percent, showsBolt: showsBolt)
         context.textPosition = CGPoint(x: layout.textX, y: layout.baselineY)
         CTLineDraw(layout.line, context)
-        drawBolt(in: layout.boltRect)
+        if showsBolt {
+            drawBolt(in: layout.boltRect)
+        }
     }
 
     /// 画闪电。

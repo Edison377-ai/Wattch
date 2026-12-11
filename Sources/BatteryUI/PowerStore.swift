@@ -5,10 +5,16 @@ import SwiftUI
 @MainActor
 public final class PowerStore: ObservableObject {
     /// 原始快照：只用于状态判断（充电、电源接入、上限维持、百分比）。
-    @Published public private(set) var snapshot: BatterySnapshot?
+    ///
+    /// 刻意不用 `@Published`：它每秒都会变，而页面上一半的内容读的是 `displaySnapshot`。
+    /// 两个属性都发布时，SwiftUI 每秒要把整棵树重算两遍；这里只在最后发布一次
+    /// `displaySnapshot`，视图照样能读到最新的 `snapshot`（body 重算时取当前值）。
+    public private(set) var snapshot: BatterySnapshot?
     /// 展示快照：SMC 数据按 1 秒刷新并平滑后的功率数据，只喂给页面上的数字与流向条。
     @Published public private(set) var displaySnapshot: BatterySnapshot?
-    @Published public private(set) var percent: Int = 0
+    /// 电量百分比。同理不单独发布：它随 `displaySnapshot` 一起更新，
+    /// 菜单栏那边本来也是定时器主动来读，不需要额外的失效通知。
+    public private(set) var percent: Int = 0
     @Published public private(set) var chargeLimit: Int = 100
     @Published public private(set) var chargeLimitSupported: Bool = false
     @Published public private(set) var chargeLimitMessage: String?
@@ -95,6 +101,7 @@ public final class PowerStore: ObservableObject {
         }
 
         snapshot = resolved
+        percent = resolved.percent
         let smc = smcSystemPower.readPowerSample()
         let batteryNetWatts = Self.batteryNetWatts(from: smc, snapshot: resolved)
         let systemWatts = Self.systemWattsForDisplay(from: smc, batteryNetWatts: batteryNetWatts)
@@ -104,7 +111,6 @@ public final class PowerStore: ObservableObject {
             adapterPowerWatts: smc.adapterWatts,
             batteryNetWatts: batteryNetWatts
         )
-        percent = resolved.percent
         refreshPowerSource()
         enforceChargeLimit()
     }
@@ -129,15 +135,24 @@ public final class PowerStore: ObservableObject {
 
     /// 展示用整机功耗。
     ///
-    /// 放电时 `PSTR` 只覆盖充电器侧，实际整机负载还要加上电池输出，否则大字会小于
-    /// 「充电器 + 电池」两栏之和。充电时电池不输出，`PSTR` 就是系统侧功耗。
+    /// 三个数字必须在同一时间窗内自洽，否则「大字」永远对不上「充电器 + 电池」：
+    /// `PSTR` 报的是**上一秒窗口**的系统功耗，而 `PDTR` 是**当前窗口**的适配器输入，
+    /// 两者天然相差一帧。电池既不充也不放时，没有任何量能桥接这个差，
+    /// 面板就会稳定偏 1~2 W，而且随负载抖动看起来「总是对不上」。
+    ///
+    /// 所以统一由适配器输入推算：**系统 = 充电器 − 电池净功率**
+    /// （充电时相减、电池补电时相加），三栏因此恒等；只有读不到适配器时才回退 `PSTR`。
     private static func systemWattsForDisplay(
         from sample: SMCPowerSample,
         batteryNetWatts: Double?
     ) -> Double? {
-        if let batteryNetWatts, batteryNetWatts < -0.05, let adapter = sample.adapterWatts {
-            return adapter + (-batteryNetWatts)
+        guard let net = batteryNetWatts else { return sample.systemWatts }
+        let adapter = sample.adapterWatts ?? 0
+        if adapter > 0.05 {
+            return max(0, adapter - net)
         }
+        // 未接电源时整机负载就等于电池输出，不必再看 PSTR。
+        if net < -0.05 { return -net }
         return sample.systemWatts
     }
 
@@ -234,9 +249,10 @@ public final class PowerStore: ObservableObject {
     /// 仅供 BatteryPreview 预览工具注入假数据，App 本身不会调用。
     public func applyPreviewSnapshot(_ value: BatterySnapshot) {
         smcSmoother.reset()
+        // 先写不发布的字段，最后写 `displaySnapshot`，保证视图重算时读到的都是一致的。
         snapshot = value
-        displaySnapshot = value
         percent = value.percent
+        displaySnapshot = value
     }
 
     public func setChargeLimit(_ requested: Int) {
