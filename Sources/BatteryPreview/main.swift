@@ -124,6 +124,52 @@ if CommandLine.arguments.contains("--icon-charge-states") {
     exit(0)
 }
 
+// `--lpm-cases`：校验「仅电池时省电」的跟随判定，不插拔电源、不写系统设置。
+if CommandLine.arguments.contains("--lpm-cases") {
+    typealias Scope = LowPowerModeController.Scope
+    var failures = 0
+
+    func check(_ name: String, _ cond: Bool) {
+        if !cond { failures += 1 }
+        print("\(cond ? "OK  " : "FAIL") \(name)")
+    }
+
+    // 目标值映射：接电源一律关；用电池按用户选择。
+    check("接电源 → 关（电池档目标为开）",
+          LowPowerModeController.followTarget(onAC: true, onBattery: true) == false)
+    check("接电源 → 关（电池档目标为关）",
+          LowPowerModeController.followTarget(onAC: true, onBattery: false) == false)
+    check("用电池 → 开（默认）",
+          LowPowerModeController.followTarget(onAC: false, onBattery: true) == true)
+    check("用电池 → 关（用户选关）",
+          LowPowerModeController.followTarget(onAC: false, onBattery: false) == false)
+
+    // 档位映射：绝不能落到 -a（那会把两档写成同一个值，正是用户遇到的老毛病）。
+    check("电池档用 -b", Scope.battery.flag == "-b")
+    check("电源档用 -c", Scope.ac.flag == "-c")
+
+    print(failures == 0 ? "全部通过" : "有 \(failures) 项不符合预期")
+    exit(failures == 0 ? 0 : 1)
+}
+
+// `--print-lpm-script`：打印「低电量模式」授权脚本（含守护 plist），
+// 供 `sh -n` / `plutil` 做静态校验，不执行、不授权。
+if CommandLine.arguments.contains("--print-lpm-script") {
+    let scopeName = ProcessInfo.processInfo.environment["LPM_SCOPE"] ?? "battery"
+    let scope: LowPowerModeController.Scope =
+        (scopeName == "ac" || scopeName == "-c") ? .ac : .battery
+    let target = (ProcessInfo.processInfo.environment["LPM_TARGET"] ?? "1") == "1"
+    // LPM_FOLLOW：1 = 跟随（电池档开）、0 = 跟随但电池档关、nil/缺省 = 不跟随。
+    let followToken = ProcessInfo.processInfo.environment["LPM_FOLLOW"]
+    let follow: Bool? = followToken == nil ? true : (followToken == "nil" ? nil : followToken == "1")
+    print(LowPowerModeController.debugInstallScript(
+        scope: scope,
+        target: target,
+        follow: follow
+    ))
+    exit(0)
+}
+
 // `--update-check`：走一遍更新检查流程（可配合 WATTCH_FAKE_CURRENT / WATTCH_UPDATE_DRYRUN 验证）。
 if CommandLine.arguments.contains("--update-check") {
     Task { @MainActor in
@@ -263,11 +309,36 @@ final class PreviewDelegate: NSObject, NSApplicationDelegate {
         if let scenario = env["BP_PREVIEW_SCENARIO"] {
             store.applyPreviewSnapshot(makeSnapshot(scenario))
         }
+        // `BP_PREVIEW_LPM_FOLLOW=1`：渲染「仅电池时省电」已开启的样子（含提示小字），
+        // 用于检查该行在开启态下的高度与对齐。
+        if env["BP_PREVIEW_LPM_FOLLOW"] != nil {
+            LowPowerModeController.shared.applyPreviewFollow(enabled: true, ready: env["BP_PREVIEW_LPM_READY"] != nil)
+        }
         // 预览开关点亮后的琥珀色样式（不触碰真实系统设置）。
         if env["BP_PREVIEW_LOWPOWER"] != nil {
             LowPowerModeController.shared.applyPreviewState(enabled: true)
         }
-        let hosting = NSHostingController(rootView: ContentView(store: store, showSettings: showSettings))
+        // `BP_PREVIEW_BACKDROP=1`：在面板后面铺一张彩色底图。
+        // 液态玻璃会采样身后的内容，只有深色纯底时看不出透明度差异；
+        // 垫上彩色渐变才能判断「透多少」是否合适。
+        let useBackdrop = env["BP_PREVIEW_BACKDROP"] != nil
+        let root: AnyView = useBackdrop
+            ? AnyView(
+                ZStack {
+                    LinearGradient(
+                        colors: [Color(red: 0.98, green: 0.55, blue: 0.25),
+                                 Color(red: 0.85, green: 0.25, blue: 0.55),
+                                 Color(red: 0.25, green: 0.45, blue: 0.95)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    ContentView(store: store, showSettings: showSettings)
+                        .padding(20)
+                }
+            )
+            : AnyView(ContentView(store: store, showSettings: showSettings))
+
+        let hosting = NSHostingController(rootView: root)
         // 窗口尺寸跟随内容：主页与设置页高度不同，固定窗口会在下方留出空白，
         // 截出来的图也就不准了。
         hosting.sizingOptions = .preferredContentSize
@@ -326,17 +397,28 @@ final class PreviewDelegate: NSObject, NSApplicationDelegate {
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             guard let windowNumber = win.windowNumber as Int? else { exit(1) }
+            var captured: CGImage?
             if let cgImage = CGWindowListCreateImage(
                 CGRect.null,
                 .optionIncludingWindow,
                 UInt32(windowNumber),
                 [.boundsIgnoreFraming, .bestResolution]
             ) {
-                let bitmap = NSBitmapImageRep(cgImage: cgImage)
-                if let png = bitmap.representation(using: .png, properties: [:]) {
-                    try? png.write(to: URL(fileURLWithPath: "/tmp/batterypower_preview.png"))
-                    print("WROTE /tmp/batterypower_preview.png")
-                }
+                captured = cgImage
+            }
+            // 锁屏时窗口截图为空白。视图层直接绘制也拿不到完整内容（SwiftUI 的玻璃层
+            // 依赖窗口合成），只会得到残缺图。宁可明确报错，也不要悄悄写下一张坏图
+            // 把 docs 里的正式截图覆盖掉。
+            guard let cgImage = captured, cgImage.isBlank == false else {
+                FileHandle.standardError.write(
+                    Data("截图失败：窗口内容为空，屏幕可能已锁定，请解锁后重试\n".utf8)
+                )
+                exit(2)
+            }
+            let bitmap = NSBitmapImageRep(cgImage: cgImage)
+            if let png = bitmap.representation(using: .png, properties: [:]) {
+                try? png.write(to: URL(fileURLWithPath: "/tmp/batterypower_preview.png"))
+                print("WROTE /tmp/batterypower_preview.png")
             }
             exit(0)
         }
@@ -407,7 +489,32 @@ final class PreviewDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+/// 判断截图是否为纯色空白（锁屏或无屏幕录制权限时窗口截图会返回全空）。
+extension CGImage {
+    var isBlank: Bool {
+        guard let provider = dataProvider,
+              let data = provider.data,
+              let ptr = CFDataGetBytePtr(data) else { return false }
+        let length = CFDataGetLength(data)
+        guard length > 4 else { return false }
+        let bytes = UnsafeRawBufferPointer(start: ptr, count: length)
+        let step = max(1, length / 4096)
+        var minValue = 255, maxValue = 0
+        for index in stride(from: 0, to: length, by: step) {
+            let value = Int(bytes[index])
+            if value < minValue { minValue = value }
+            if value > maxValue { maxValue = value }
+        }
+        return maxValue - minValue <= 2
+    }
+}
+
 let app = NSApplication.shared
+// `BP_PREVIEW_LIGHT=1`：强制浅色外观，用来检查浅色模式下的对比度
+// （面板底色、文字与开关在浅色下是否还看得清）。
+if ProcessInfo.processInfo.environment["BP_PREVIEW_LIGHT"] != nil {
+    app.appearance = NSAppearance(named: .aqua)
+}
 let delegate = PreviewDelegate()
 app.delegate = delegate
 app.setActivationPolicy(.regular)

@@ -26,7 +26,7 @@ private struct GlassPanel<Content: View>: View {
         if #available(macOS 26.0, *) {
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background { GlassBackdrop(tint: nil, cornerRadius: 12) }
+                .background { GlassBackdrop(tint: nil, cornerRadius: 12, underlayOpacity: 0.60) }
         } else {
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -42,7 +42,7 @@ private struct GlassCard: ViewModifier {
 
     func body(content: Content) -> some View {
         if #available(macOS 26.0, *) {
-            content.background { GlassBackdrop(tint: tint, cornerRadius: 16) }
+            content.background { GlassBackdrop(tint: tint, cornerRadius: 16, underlayOpacity: 0.44) }
         } else {
             content
                 .background(RoundedRectangle(cornerRadius: 16).fill(tint ?? Color.secondary.opacity(0.08)))
@@ -61,16 +61,31 @@ private struct GlassCard: ViewModifier {
 private struct GlassBackdrop: View, Equatable {
     let tint: Color?
     let cornerRadius: CGFloat
+    /// 底色不透明度：玻璃下方垫一层近乎实色的底，压低「能看清桌面内容」的观感。
+    ///
+    /// 液态玻璃本身几乎全透，面板贴在深色桌面上时会透出背后的内容，读数字时干扰明显。
+    /// 这里不换素材、也不把玻璃改成纯色，只在它下面垫一层窗口底色——
+    /// 玻璃依然做模糊与折射，但采样的是这层底色，于是观感更实、文字对比度更高。
+    let underlayOpacity: Double
 
     var body: some View {
         if #available(macOS 26.0, *) {
-            Color.clear.glassEffect(
-                .regular.tint(tint),
-                in: RoundedRectangle(cornerRadius: cornerRadius)
-            )
+            Color.clear
+                .glassEffect(
+                    .regular.tint(tint),
+                    in: RoundedRectangle(cornerRadius: cornerRadius)
+                )
+                .background {
+                    RoundedRectangle(cornerRadius: cornerRadius)
+                        .fill(Color(nsColor: .windowBackgroundColor).opacity(underlayOpacity))
+                }
         } else {
             RoundedRectangle(cornerRadius: cornerRadius)
                 .fill(tint ?? Color.secondary.opacity(0.08))
+                .background(
+                    RoundedRectangle(cornerRadius: cornerRadius)
+                        .fill(Color(nsColor: .windowBackgroundColor).opacity(underlayOpacity))
+                )
         }
     }
 }
@@ -568,6 +583,47 @@ public struct ContentView: View {
         }
     }
 
+    // MARK: - 低电量跟随电源
+
+    /// 「仅使用电池时开启低电量模式」：接上电源自动关闭，拔掉自动开启。
+    private var lowPowerFollowRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "bolt.batteryblock")
+                    .font(.system(size: 13))
+                    .foregroundStyle(PowerPalette.amber)
+                Text("仅电池时省电")
+                    .font(.callout)
+                Spacer()
+                CapsuleToggle(
+                    isOn: Binding(
+                        get: { lowPower.followsPowerSource },
+                        set: { lowPower.followsPowerSource = $0 }
+                    ),
+                    label: "仅电池时省电",
+                    onValue: "已开启",
+                    offValue: "已关闭"
+                )
+                .disabled(!lowPower.isSupported)
+            }
+
+            // 只在需要时给一句提示，平时不占版面。
+            if lowPower.followsPowerSource, !lowPower.isPasswordlessReady {
+                Text(lowPower.channelOutdated
+                     ? "授权规则需要更新一次：先关掉开关再打开即可"
+                     : "首次切换需授权一次，之后插拔电源自动生效")
+                    .font(.caption2)
+                    .foregroundStyle(PowerPalette.amber)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let hint = lowPower.hint, lowPower.followsPowerSource {
+                Text(hint)
+                    .font(.caption2)
+                    .foregroundStyle(PowerPalette.amber)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
     // MARK: - 残留授权清理
 
     private var cleanupRow: some View {
@@ -649,6 +705,12 @@ public struct ContentView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
                 .modifier(GlassCard(tint: nil))
+
+            // 仅电池时省电
+            lowPowerFollowRow
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .modifier(GlassCard(tint: PowerPalette.amber.opacity(0.08)))
 
             // 检查更新
             updateRow

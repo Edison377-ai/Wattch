@@ -107,6 +107,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.store.refreshPower()
                 self.updateMenuBar()
                 self.schedulePowerSettlingBurst()
+                // 开启了「仅电池时省电」就按新电源状态立即应用一次：
+                // 拔掉→开、插上→关。延迟半秒，等 powerd 把电源类型稳定下来。
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    LowPowerModeController.shared.applyFollowedState()
+                }
             }
         }
         startPowerSourceMonitor()
@@ -170,6 +175,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         startPercentTimer()
         UpdateChecker.shared.startAutoCheck()
+
+        // 开机/重启后按当前电源纠正一次：
+        // 低电量模式是持久设置，上次在电池上开的会带过来，接着电源启动时应当关掉。
+        LowPowerModeController.shared.applyFollowedState(force: true)
 
         // 仅供本地量测：`WATTCH_OPEN_PANEL=1` 启动后自动展开面板，
         // 这样可以用 ps / sample 对比「面板收起 vs 展开」两态的 CPU 占用。
