@@ -52,6 +52,11 @@ public final class LowPowerModeController: ObservableObject {
     /// sudo 直接拒绝。表现为「点了没反应」，所以这里显式标记，让 UI 提示需要重新授权一次。
     @Published public private(set) var channelOutdated = false
 
+    /// 关了开关、但电池档还没清干净（缺权限或当时有别的操作在跑）。
+    ///
+    /// 界面据此给出提示：否则用户以为已经关好了，拔电却仍会跳省电。
+    @Published public private(set) var hasPendingReset = false
+
     private var stateObserver: NSObjectProtocol?
 
     // MARK: - 固定路径
@@ -67,6 +72,7 @@ public final class LowPowerModeController: ObservableObject {
         // 默认不跟随，保持用户手动控制的行为；开启后才由插拔驱动。
         _followsPowerSource = UserDefaults.standard.object(forKey: Self.followKey) as? Bool ?? false
         followTargetOnBattery = UserDefaults.standard.object(forKey: Self.batteryTargetKey) as? Bool ?? true
+        hasPendingReset = UserDefaults.standard.bool(forKey: Self.pendingResetKey)
         refreshInstallMode()
 
         // 面板外（控制中心 / 系统设置）改动时同步状态。
@@ -137,7 +143,14 @@ public final class LowPowerModeController: ObservableObject {
     /// 启动时那次调用很可能因为通道还没验完而直接返回，若就此作罢，
     /// 插拔之前的状态就一直是旧的。这里在确认通道可用之后重放一次。
     private func scheduleFollowAfterProbe() {
-        guard followsPowerSource else { return }
+        // 先补欠账：之前关了开关却没权限写电池档的，此时通道已就绪，可以补清了。
+        flushPendingBatteryResetIfNeeded()
+        guard followsPowerSource else {
+            // 开关是关的，但电池档可能仍残留 1（旧版本写进去的）。
+            // 不核对的话，系统会继续按「仅电池时开启」跟随，开关形同虚设。
+            reconcileBatteryScopeIfNeeded()
+            return
+        }
         if isPasswordlessReady {
             applyFollowedState(force: true)
         } else if pendingFollowAuthorization {
@@ -145,6 +158,33 @@ public final class LowPowerModeController: ObservableObject {
             // 免得多弹一次框、也免得多按一次开关。
             pendingFollowAuthorization = false
             requestAuthorization()
+        }
+    }
+
+    /// 开关处于关闭状态时，核对电池档是否被残留的 1 占着；占着就清掉。
+    ///
+    /// 这条是自愈路径，覆盖「升级前就被写脏」的情况：那时还没有撤销逻辑，
+    /// 光靠用户再点一次开关是不会触发清理的。
+    private func reconcileBatteryScopeIfNeeded() {
+        // 判别依据是「这个开关曾被用过」，而不是「有污染标记」。
+        //
+        // 只看标记会漏掉最常见的场景：用户在界面上关掉开关后重启 App，
+        // 存储里已是 false，但电池档还是上次跟随写进去的 1 —— 此时没有标记，
+        // 于是没人清零，拔电照样跳省电，正是用户遇到的问题。
+        //
+        // 而完全没有 followKey 的用户，是把「仅电池时开启」当系统偏好自己设的，
+        // 那是他的选择，不该被我们的启动逻辑改掉。
+        let everUsed = UserDefaults.standard.object(forKey: Self.followKey) != nil
+        guard everUsed else { return }
+        guard isPasswordlessReady, !isWorking, !followsPowerSource else { return }
+        Task { @MainActor in
+            guard await self.batteryScopeEnabled() else {
+                // 已经是 0 了，待办作废，别让它一直挂着。
+                self.setPendingReset(false)
+                return
+            }
+            guard !self.followsPowerSource else { return }
+            self.resetBatteryScope()
         }
     }
 
@@ -173,10 +213,22 @@ public final class LowPowerModeController: ObservableObject {
         get { _followsPowerSource }
         set {
             let old = _followsPowerSource
-            _followsPowerSource = newValue
             guard newValue != old else { return }
+            // 必须走 objectWillChange：它不是 @Published，否则点一下界面不会重绘，
+            // 用户看到的是旧状态，会以为「点了没反应」而再点一次，状态就又翻回去了。
+            objectWillChange.send()
+            _followsPowerSource = newValue
             UserDefaults.standard.set(newValue, forKey: Self.followKey)
-            guard newValue else { return }
+
+            guard newValue else {
+                // 关掉时必须把之前写进电池档的 `1` 撤销。
+                //
+                // 那个写入是持久的：留在系统电源配置里，macOS 就会继续按
+                // 「仅使用电池时开启」执行，表现就是开关关着、拔电却照样跳省电。
+                // 只停 App 自己的跟随是不够的，必须把档位改回 0。
+                cancelFollow()
+                return
+            }
             // 刚打开时通道可能还没装（或者还是只放行 `-a` 的旧规则）。
             // 此时直接发起一次授权，装好之后插拔才会自动生效。
             if isPasswordlessReady {
@@ -228,7 +280,6 @@ public final class LowPowerModeController: ObservableObject {
         hint = nil
 
         Task { @MainActor in
-            defer { self.isWorking = false }
             NotificationCenter.default.post(name: .batteryPowerAuthorizationWillShow, object: nil)
             let outcome = await Self.installPasswordless(
                 target: target,
@@ -250,6 +301,10 @@ public final class LowPowerModeController: ObservableObject {
                 hint = message.isEmpty ? "安装免密授权失败" : message
                 followsPowerSource = false
             }
+            // 取消/失败时上面会把开关拨回关闭，那条路径会请求清电池档；
+            // 但此刻 isWorking 还占着，请求只能记待办。释放后立刻补办。
+            self.isWorking = false
+            self.settlePendingReset()
         }
     }
 
@@ -271,6 +326,114 @@ public final class LowPowerModeController: ObservableObject {
         lastAppliedOnAC = onAC
     }
 
+    /// 关掉「仅电池时省电」时，撤销之前写进电池档的值。
+    ///
+    /// 只把 App 的跟随逻辑停掉是不够的：`-b 1` 已经持久写进了系统电源配置，
+    /// 此后 macOS 会自己按「仅使用电池时开启」跟随，表现就是开关关着、拔电照样跳。
+    /// 所以这里必须把电池档写回 0，让系统那一层也彻底停下来。
+    ///
+    /// 没有免密通道时不能弹授权框（用户刚把开关关掉，此时再弹框很突兀），
+    /// 只能记下待办，等下次有静默机会时补写；`markPendingBatteryReset` 负责这件事。
+    private func cancelFollow() {
+        pendingFollowAuthorization = false
+        lastAppliedOnAC = nil
+        guard isPasswordlessReady else {
+            markPendingBatteryReset()
+            return
+        }
+        resetBatteryScope()
+    }
+
+    /// 电池档仍未清干净。
+    ///
+    /// 用独立标记而不是「现读现判」：无通道时读到的 1 可能正是要清的值，
+    /// 但此刻没权限写，只能记住，等通道就绪后再补。
+    private static let pendingResetKey = "BatteryPower.lowPowerPendingReset"
+
+    private func markPendingBatteryReset() {
+        Task { @MainActor in
+            // 电池档本来就是 0 就不用记待办，免得多做一次无意义的写入。
+            guard await self.batteryScopeEnabled() else {
+                self.setPendingReset(false)
+                return
+            }
+            self.setPendingReset(true)
+        }
+    }
+
+    /// 读取系统电池档的 lowpowermode 值。
+    ///
+    /// `pmset -g custom` 不需要 root，输出里「Battery Power:」段落下的
+    /// `lowpowermode` 就是系统设置里那一项的值。
+    private func batteryScopeEnabled() async -> Bool {
+        let result = await Self.runProcess("/usr/bin/pmset", ["-g", "custom"])
+        guard result.code == 0 else { return false }
+        return Self.parseBatteryScopeEnabled(result.stdout)
+    }
+
+    /// 从 `pmset -g custom` 输出里取出电池档的值。
+    ///
+    /// 抽成纯函数是为了能用真实输出做用例：这段解析一旦读错段落，
+    /// 就会把电源档的值当成电池档，导致「以为已经清干净」或「误判还在开」。
+    public nonisolated static func parseBatteryScopeEnabled(_ output: String) -> Bool {
+        var inBattery = false
+        for line in output.split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("Battery Power:") { inBattery = true; continue }
+            if trimmed.hasPrefix("AC Power:") { inBattery = false; continue }
+            if inBattery, trimmed.hasPrefix("lowpowermode") {
+                return trimmed.split(separator: " ").last.map { $0 == "1" } ?? false
+            }
+        }
+        return false
+    }
+
+    /// 把电池档写回 0（走已装通道，静默）。
+    private func resetBatteryScope() {
+        guard !isWorking else {
+            // 有别的操作在跑（例如刚插拔、正在写另一档）。这里绝不能静默丢弃：
+            // 丢掉就意味着电池档一直停在 1，开关关着也照样跳省电。
+            // 记下待清标记，等这一轮结束后的探测收尾再补写。
+            setPendingReset(true)
+            return
+        }
+        isWorking = true
+        Task { @MainActor in
+            defer { self.isWorking = false }
+            let ok = await self.applySilently(false, scope: .battery)
+            if ok {
+                setPendingReset(false)
+                self.hint = nil
+            } else {
+                setPendingReset(true)
+                self.channelOutdated = true
+            }
+            // 若电池档被切开时正用着电池，当前生效值也会跟着变，读一次真实状态。
+            self.isEnabled = ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
+    }
+
+    /// 待清标记的唯一写入口：UserDefaults 与界面状态必须同步更新。
+    ///
+    /// 只写 UserDefaults 的话，设置页拿不到变化通知；用户关了开关却看不到
+    /// 「还没清干净」的提示，会以为已经生效了。
+    private func setPendingReset(_ value: Bool) {
+        let has = UserDefaults.standard.bool(forKey: Self.pendingResetKey)
+        if value {
+            UserDefaults.standard.set(true, forKey: Self.pendingResetKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.pendingResetKey)
+        }
+        if has != value { hasPendingReset = value }
+    }
+
+    /// 通道就绪后，补做之前欠下的电池档清零。
+    private func flushPendingBatteryResetIfNeeded() {
+        guard UserDefaults.standard.bool(forKey: Self.pendingResetKey) else { return }
+        guard !followsPowerSource, isPasswordlessReady else { return }
+        resetBatteryScope()
+    }
+
     /// 只走已安装的通道，失败就记下「通道失效」，**绝不**弹授权框。
     ///
     /// 插拔与启动都是无人值守的场景，弹密码框会直接打断用户。真失败了就标记出来，
@@ -279,20 +442,36 @@ public final class LowPowerModeController: ObservableObject {
         guard !isWorking else { return }
         isWorking = true
         Task { @MainActor in
-            defer { self.isWorking = false }
             if await applySilently(target, scope: scope) {
                 isEnabled = target
                 channelOutdated = false
+                // 成功了就把上次的失败提示收掉，否则那句「自动切换未生效」
+                // 会一直挂在那里，用户以为还没修好。
+                hint = nil
             } else {
                 channelOutdated = true
                 hint = "自动切换未生效，请重新授权一次"
                 lastAppliedOnAC = nil
             }
+            // 先释放占用，再补办待办：resetBatteryScope 自己也要抢 isWorking，
+            // 若此时还占着就会被它当成「别的操作在跑」而再次记成待办，形成死循环。
+            self.isWorking = false
+            self.settlePendingReset()
         }
+    }
+
+    /// 一轮操作结束后收尾：把悬着的「电池档待清」补掉。
+    ///
+    /// 清零请求在 isWorking 期间到达时只能记待办，如果不在每轮结束时检查，
+    /// 就得等下一次通道探测才有人处理——期间电池档停在 1，开关关着照样跳省电。
+    private func settlePendingReset() {
+        guard hasPendingReset, !followsPowerSource, !isWorking else { return }
+        resetBatteryScope()
     }
 
     /// 仅供预览工具：渲染「仅电池时省电」已开启的样子，不写 UserDefaults、不碰系统。
     public func applyPreviewFollow(enabled: Bool, ready: Bool) {
+        if enabled != _followsPowerSource { objectWillChange.send() }
         _followsPowerSource = enabled
         previewReadyOverride = ready
         installMode = ready ? .sudoers : .none
@@ -369,6 +548,10 @@ public final class LowPowerModeController: ObservableObject {
             case .failed(let message):
                 hint = message.isEmpty ? "安装免密授权失败" : message
             }
+            // 手动切换占用 isWorking 期间，用户可能顺手关了「仅电池时省电」，
+            // 那次清零会被记成待办。收尾后补一次，不留悬案。
+            self.isWorking = false
+            self.settlePendingReset()
         }
     }
 

@@ -148,6 +148,31 @@ if CommandLine.arguments.contains("--lpm-cases") {
     check("电池档用 -b", Scope.battery.flag == "-b")
     check("电源档用 -c", Scope.ac.flag == "-c")
 
+    // 电池档解析：关闭后要读准这一项，才能判断「是否还需要把 1 清成 0」。
+    let sampleOn = """
+    Battery Power:
+     Sleep On Power Button 1
+     lowpowermode         1
+     standby              1
+    AC Power:
+     Sleep On Power Button 1
+     lowpowermode         0
+     standby              1
+    """
+    let sampleOff = """
+    Battery Power:
+     Sleep On Power Button 1
+     lowpowermode         0
+    AC Power:
+     Sleep On Power Button 1
+     lowpowermode         1
+    """
+    check("读电池档=1", LowPowerModeController.parseBatteryScopeEnabled(sampleOn) == true)
+    check("读电池档=0", LowPowerModeController.parseBatteryScopeEnabled(sampleOff) == false)
+    // 电源档为 1、电池档为 0 时绝不能误读成「还开着」——那会多做一次无谓写入。
+    check("不被电源档串读", LowPowerModeController.parseBatteryScopeEnabled(sampleOff) == false)
+    check("空输入按关处理", LowPowerModeController.parseBatteryScopeEnabled("") == false)
+
     print(failures == 0 ? "全部通过" : "有 \(failures) 项不符合预期")
     exit(failures == 0 ? 0 : 1)
 }

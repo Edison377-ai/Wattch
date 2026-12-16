@@ -620,6 +620,13 @@ public struct ContentView: View {
                     .font(.caption2)
                     .foregroundStyle(PowerPalette.amber)
                     .fixedSize(horizontal: false, vertical: true)
+            } else if lowPower.hasPendingReset, !lowPower.followsPowerSource {
+                // 开关关了、但系统的电池档还留着一份「开启」，拔电仍会跳省电。
+                // 静默失败的代价是用户以为已经关好了，所以这里必须说清楚。
+                Text("已关闭，但系统里那份“仅电池时开启”还没清掉，请点开再关一次")
+                    .font(.caption2)
+                    .foregroundStyle(PowerPalette.amber)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
