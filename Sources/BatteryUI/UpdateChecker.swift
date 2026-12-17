@@ -312,9 +312,35 @@ public final class UpdateChecker: ObservableObject {
         let digest: String?
     }
 
-    /// 读取最新 Release。只走官方 API：它同时提供版本号与附件摘要，
-    /// 摘要能保证下载到的安装包没被掉包，这比多几条备用路径更重要。
+    /// 读取最新 Release。
+    ///
+    /// 首选官方 API：一次请求就同时拿到版本号与附件摘要。但它有硬限制——未认证
+    /// 调用按 **出口 IP** 计每小时 60 次，共享代理（公司网络、机场出口）里别人用光
+    /// 配额就会对我们返回 403，与我们的代码无关。所以配额耗尽或网络异常时退到
+    /// GitHub 网页端：`releases/latest` 的跳转给出 tag，`expanded_assets` 页把
+    /// 附件名、下载地址和 sha256 摘要都写在 HTML 里，同样能校验完整性，
+    /// 而且网页端不占 API 配额。
     private func fetchLatestRelease() async throws -> Release {
+        var apiFailure: Error?
+        do {
+            return try await fetchFromAPI()
+        } catch {
+            apiFailure = error
+            Self.log("API 不可用（\(error.localizedDescription)），改用网页端")
+        }
+        do {
+            return try await fetchFromWeb()
+        } catch {
+            // 两条路都断了：优先报网页端的原因（通常是真实的网络问题），
+            // 但把 API 的消息一并带上，便于判断到底是配额还是网络。
+            Self.log("网页端也失败：\(error.localizedDescription)")
+            throw UpdateError.network(
+                "\(error.localizedDescription)（接口：\(apiFailure?.localizedDescription ?? "未知")）"
+            )
+        }
+    }
+
+    private func fetchFromAPI() async throws -> Release {
         guard let url = URL(string: "\(Self.apiBase)/repos/\(Self.repo)/releases/latest") else {
             throw UpdateError.network("更新地址无效")
         }
@@ -324,8 +350,18 @@ public final class UpdateChecker: ObservableObject {
 
         Self.log("请求 \(url.absoluteString)")
         let (data, response) = try await send(request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw UpdateError.network("GitHub 返回 \((response as? HTTPURLResponse)?.statusCode ?? -1)")
+        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+            // 403 基本都是配额耗尽，把「原因」说清楚，用户才知道这不是坏了。
+            if http.statusCode == 403 {
+                throw UpdateError.network(
+                    "GitHub 接口拒绝了请求（403）。多半是这个网络出口的公共配额用完了，"
+                    + "通常一小时内自动恢复，也可以点「查看发布页」手动下载。"
+                )
+            }
+            if http.statusCode == 404 {
+                throw UpdateError.network("找不到发布信息（404），仓库或版本可能已变更")
+            }
+            throw UpdateError.network("GitHub 返回 \(http.statusCode)")
         }
         guard
             let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -351,6 +387,91 @@ public final class UpdateChecker: ObservableObject {
             dmgName: name,
             digest: (asset["digest"] as? String)
         )
+    }
+
+    /// 网页端回退：不占 API 配额，照样拿到版本号、下载地址与 sha256。
+    private func fetchFromWeb() async throws -> Release {
+        let latest = URL(string: "https://github.com/\(Self.repo)/releases/latest")!
+        var request = URLRequest(url: latest)
+        request.setValue("text/html", forHTTPHeaderField: "Accept")
+        Self.log("请求（网页端）\(latest.absoluteString)")
+        let (_, latestResponse) = try await send(request)
+        // `releases/latest` 会 302 到 `/releases/tag/v1.9`，tag 就在最终地址里。
+        guard let finalURL = latestResponse.url,
+              let tag = Self.tagFromReleaseURL(finalURL)
+        else { throw UpdateError.badResponse }
+
+        let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+        // 附件页是独立片段，`/releases/tag/v1.9` 里也用同样的 URL 懒加载，
+        // 直接请求拿到的就是完整 HTML。
+        let assetsURL = URL(string: "https://github.com/\(Self.repo)/releases/expanded_assets/\(tag)")!
+        var assetsRequest = URLRequest(url: assetsURL)
+        assetsRequest.setValue("text/html", forHTTPHeaderField: "Accept")
+        let (data, assetsResponse) = try await send(assetsRequest)
+        let status = (assetsResponse as? HTTPURLResponse)?.statusCode ?? -1
+        guard status == 200, let html = String(data: data, encoding: .utf8) else {
+            throw UpdateError.network("附件列表读取失败（\(status)）")
+        }
+        guard let asset = Self.parseAsset(fromHTML: html) else {
+            throw UpdateError.noAsset
+        }
+        if asset.digest == nil {
+            Self.log("警告：网页端没读到摘要，下载后只能校验版本与 Bundle ID")
+        }
+        return Release(
+            version: version,
+            notes: "",
+            dmgURL: asset.url,
+            dmgName: asset.name,
+            digest: asset.digest
+        )
+    }
+
+    /// 从 `https://github.com/…/releases/tag/v1.9` 里取出 `v1.9`。
+    public nonisolated static func tagFromReleaseURL(_ url: URL) -> String? {
+        let components = url.pathComponents
+        guard let index = components.firstIndex(of: "tag"),
+              index + 1 < components.count
+        else { return nil }
+        let tag = components[index + 1]
+        return tag.isEmpty ? nil : tag
+    }
+
+    /// 附件页 HTML 里每个附件一个 `<li>`，dmg 那条含下载链接、文件名和 sha256。
+    /// GitHub 改版会让正则失配，此时返回 nil 走「无附件」错误，不会静默装错东西。
+    public nonisolated static func parseAsset(fromHTML html: String) -> (name: String, url: URL, digest: String?)? {
+        // 先按 <li> 切块，避免把源码包或其它附件混进来。
+        let blocks = html.components(separatedBy: "<li")
+        for block in blocks {
+            guard let nameRange = block.range(of: "class=\"text-bold\">") else { continue }
+            let rest = block[nameRange.upperBound...]
+            guard let close = rest.range(of: "</span>") else { continue }
+            let name = String(rest[..<close.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard name.hasSuffix(".dmg") else { continue }
+
+            // 下载地址：形如 /owner/repo/releases/download/v1.9/Wattch-1.9.dmg
+            guard let hrefRange = block.range(of: "href=\"/"),
+                  let quote = block[hrefRange.upperBound...].range(of: "\"")
+            else { continue }
+            let path = "/" + String(block[hrefRange.upperBound..<quote.lowerBound])
+            guard let url = URL(string: "https://github.com" + path) else { continue }
+
+            // 摘要：`clipboard-copy ... value="sha256:…"`，也可能只以纯文本出现。
+            var digest: String?
+            if let valueRange = block.range(of: "value=\"sha256:") {
+                let tail = block[valueRange.upperBound...]
+                if let end = tail.range(of: "\"") {
+                    digest = "sha256:" + String(tail[..<end.lowerBound])
+                }
+            }
+            if digest == nil, let plain = block.range(of: "sha256:") {
+                let tail = block[plain.upperBound...]
+                let hex = tail.prefix(while: { $0.isHexDigit })
+                if hex.count == 64 { digest = "sha256:" + hex }
+            }
+            return (name, url, digest)
+        }
+        return nil
     }
 
     /// 发一次请求，失败重试一次；`URLError` 统一翻译成用户能看懂的话。
@@ -494,11 +615,15 @@ public final class UpdateChecker: ObservableObject {
     }
 
     /// 发布说明只取前几行，弹窗里不铺长文。
+    /// 网页端回退拿不到正文（为空），这时给一句可操作的话，别让弹窗空着。
     private func summary(of notes: String) -> String {
         let lines = notes
             .split(separator: "\n")
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty && !$0.hasPrefix("一个常驻") }
+        guard !lines.isEmpty else {
+            return "可以现在下载安装，也可以先查看发布页。"
+        }
         return lines.prefix(5).joined(separator: "\n")
     }
 

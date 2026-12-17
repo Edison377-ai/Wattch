@@ -177,8 +177,69 @@ if CommandLine.arguments.contains("--lpm-cases") {
     exit(failures == 0 ? 0 : 1)
 }
 
-// `--print-lpm-script`：打印「低电量模式」授权脚本（含守护 plist），
-// 供 `sh -n` / `plutil` 做静态校验，不执行、不授权。
+// `--update-parse-cases`：校验网页端回退的解析。API 配额用尽时（403）只能靠它，
+// 解析错了会下到错的包或拿不到摘要，所以逐项固定住。
+if CommandLine.arguments.contains("--update-parse-cases") {
+    var failures = 0
+    func check(_ name: String, _ cond: Bool) {
+        if !cond { failures += 1 }
+        print("\(cond ? "OK  " : "FAIL") \(name)")
+    }
+
+    // 跳转目标：/releases/latest → /releases/tag/v1.9
+    check("从 tag 页地址取版本",
+          UpdateChecker.tagFromReleaseURL(URL(string: "https://github.com/o/r/releases/tag/v1.9")!) == "v1.9")
+    check("带 query 也能取",
+          UpdateChecker.tagFromReleaseURL(URL(string: "https://github.com/o/r/releases/tag/v2.0?x=1")!) == "v2.0")
+    check("不是 tag 页则取不到",
+          UpdateChecker.tagFromReleaseURL(URL(string: "https://github.com/o/r/releases")!) == nil)
+    check("空 tag 取不到",
+          UpdateChecker.tagFromReleaseURL(URL(string: "https://github.com/o/r/releases/tag/")!) == nil)
+
+    // 附件页：结构取真实页面（必须是 <li 分块、text-bold 包文件名、
+    // clipboard-copy 带 sha256），否则解析出来的是源码包而不是 dmg。
+    let assetsHTML = """
+    <ul><li data-view-component="true" class="Box-row">
+    <a href="/o/r/releases/download/v1.9/Wattch-1.9.dmg" rel="nofollow">
+    <span class="text-bold">Wattch-1.9.dmg</span></a>
+    <clipboard-copy value="sha256:4fdc4e626f1f7f1683165b6f55a727cfdeffcd77d95448e91584906d26586c99"
+    </clipboard-copy></li>
+    <li><a href="/o/r/archive/refs/tags/v1.9.zip"><span class="text-bold">Source code</span> (zip)</a></li>
+    </ul>
+    """
+    if let asset = UpdateChecker.parseAsset(fromHTML: assetsHTML) {
+        check("取到 dmg 文件名", asset.name == "Wattch-1.9.dmg")
+        check("取到下载地址",
+              asset.url.absoluteString == "https://github.com/o/r/releases/download/v1.9/Wattch-1.9.dmg")
+        check("取到 sha256 摘要",
+              asset.digest == "sha256:4fdc4e626f1f7f1683165b6f55a727cfdeffcd77d95448e91584906d26586c99")
+    } else {
+        check("能从附件页解析出 dmg", false)
+        check("取到下载地址", false)
+        check("取到 sha256 摘要", false)
+    }
+
+    // 只有源码包时不能硬凑出一个包来。
+    let sourceOnly = """
+    <li><a href="/o/r/archive/refs/tags/v1.9.zip">
+    <span class="text-bold">Source code</span> (zip)</a></li>
+    """
+    check("只有源码包时不误取", UpdateChecker.parseAsset(fromHTML: sourceOnly) == nil)
+    check("空页面不误取", UpdateChecker.parseAsset(fromHTML: "") == nil)
+    // 摘要缺失时仍返回包信息（由挂载后的版本号+BundleID 兜底校验），不能当成解析失败。
+    let noDigest = """
+    <li><a href="/o/r/releases/download/v1.9/Wattch-1.9.dmg">
+    <span class="text-bold">Wattch-1.9.dmg</span></a></li>
+    """
+    if let asset = UpdateChecker.parseAsset(fromHTML: noDigest) {
+        check("无摘要仍可取包", asset.name == "Wattch-1.9.dmg" && asset.digest == nil)
+    } else {
+        check("无摘要仍可取包", false)
+    }
+
+    print(failures == 0 ? "全部通过" : "有 \(failures) 项不符合预期")
+    exit(failures == 0 ? 0 : 1)
+}
 if CommandLine.arguments.contains("--print-lpm-script") {
     let scopeName = ProcessInfo.processInfo.environment["LPM_SCOPE"] ?? "battery"
     let scope: LowPowerModeController.Scope =
