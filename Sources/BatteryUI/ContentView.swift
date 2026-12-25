@@ -3,7 +3,7 @@ import BatteryCore
 import SwiftUI
 
 /// 清爽双色：薄荷绿代表电池，柔紫代表充电器；琥珀黄专用于低电量模式，与菜单栏图标同色。
-private enum PowerPalette {
+enum PowerPalette {
     static let mint = Color(red: 0.16, green: 0.76, blue: 0.64)
     static let violet = Color(red: 0.58, green: 0.48, blue: 0.88)
     static let amber = Color(red: 0.95, green: 0.71, blue: 0.10)
@@ -91,7 +91,7 @@ private struct GlassBackdrop: View, Equatable {
 }
 
 /// 胶囊形玻璃按钮：选中时用薄荷色着色。
-private struct GlassPill: ViewModifier {
+struct GlassPill: ViewModifier {
     let tint: Color?
 
     func body(content: Content) -> some View {
@@ -152,6 +152,10 @@ public struct ContentView: View {
             header
 
             powerCard
+
+            ChargeHistoryCard(currentPercent: store.percent)
+                .padding(12)
+                .modifier(GlassCard(tint: PowerPalette.mint.opacity(0.08)))
 
             chargeLimitSection
                 .padding(12)

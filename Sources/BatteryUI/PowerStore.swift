@@ -102,6 +102,7 @@ public final class PowerStore: ObservableObject {
 
         snapshot = resolved
         percent = resolved.percent
+        ChargeHistoryStore.shared.record(percent: resolved.percent)
         let smc = smcSystemPower.readPowerSample()
         let batteryNetWatts = Self.batteryNetWatts(from: smc, snapshot: resolved)
         let systemWatts = Self.systemWattsForDisplay(from: smc, batteryNetWatts: batteryNetWatts)
@@ -199,8 +200,10 @@ public final class PowerStore: ObservableObject {
         if let fresh = BatteryReader.read() {
             snapshot = fresh
             percent = fresh.percent
+            ChargeHistoryStore.shared.record(percent: fresh.percent)
         } else if let value = BatteryReader.readPercent() {
             percent = value
+            ChargeHistoryStore.shared.record(percent: value)
         }
         enforceChargeLimit()
         // 顺带对齐电源状态，万一漏掉了插拔回调，图标最多晚 5 秒自我纠正。

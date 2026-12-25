@@ -240,6 +240,89 @@ if CommandLine.arguments.contains("--update-parse-cases") {
     print(failures == 0 ? "全部通过" : "有 \(failures) 项不符合预期")
     exit(failures == 0 ? 0 : 1)
 }
+// `--history-cases`：校验电量曲线的采样合并、取窗、纵轴范围与时间文案。
+if CommandLine.arguments.contains("--history-cases") {
+    var failures = 0
+    func check(_ name: String, _ cond: Bool) {
+        if !cond { failures += 1 }
+        print("\(cond ? "OK  " : "FAIL") \(name)")
+    }
+
+    typealias Sample = ChargeHistorySample
+    let t0: TimeInterval = 1_800_000_000
+
+    // 采样合并
+    let first = ChargeHistory.updated([], percent: 62, at: t0)
+    check("首点记录", first.count == 1 && first[0].percent == 62)
+    let same = ChargeHistory.updated(first, percent: 62, at: t0 + 60)
+    check("同值未到心跳不追加", same.count == 1)
+    let heart = ChargeHistory.updated(first, percent: 62, at: t0 + ChargeHistory.heartbeat)
+    check("同值到心跳补点", heart.count == 2)
+    let changed = ChargeHistory.updated(first, percent: 61, at: t0 + 60)
+    check("变值立刻追加", changed.count == 2 && changed[1].percent == 61)
+    let back = ChargeHistory.updated(first, percent: 55, at: t0 - 1)
+    check("时间回退不追加", back.count == 1)
+    let clamped = ChargeHistory.updated([], percent: 130, at: t0)
+    check("百分比越界夹紧", clamped.first?.percent == 100)
+
+    // 裁剪
+    let stale = [
+        Sample(time: t0 - ChargeHistory.retention - 100, percent: 90),
+        Sample(time: t0 - 60, percent: 80),
+    ]
+    let pruned = ChargeHistory.updated(stale, percent: 70, at: t0)
+    check("丢弃超期旧点", pruned.count == 2 && pruned[0].percent == 80 && pruned[1].percent == 70)
+
+    // 取窗
+    let now = t0
+    let window: TimeInterval = 3600
+    let samples = [
+        Sample(time: now - 7200, percent: 80),
+        Sample(time: now - 3000, percent: 75),
+        Sample(time: now - 1500, percent: 70),
+    ]
+    let series = ChargeHistory.series(samples, window: window, now: now, currentPercent: 68)
+    check("窗口前锚点被带上", series.first?.percent == 80 && series.first?.time == now - 7200)
+    check("窗口内点都在", series.contains { $0.percent == 75 } && series.contains { $0.percent == 70 })
+    check("右端补当前值", series.last?.percent == 68 && series.last?.time == now)
+    check("空历史不出曲线",
+          ChargeHistory.series([], window: window, now: now, currentPercent: 62).isEmpty)
+    let onlyOld = [Sample(time: now - 7200, percent: 80)]
+    check("窗口内无采样返回空",
+          ChargeHistory.series(onlyOld, window: window, now: now, currentPercent: 62).isEmpty)
+    let atNow = [
+        Sample(time: now - 10, percent: 60),
+        Sample(time: now, percent: 62),
+    ]
+    let replaced = ChargeHistory.series(atNow, window: window, now: now, currentPercent: 61)
+    check("末点贴近现在时替换而不是重复",
+          replaced.filter { $0.time == now }.count == 1 && replaced.last?.percent == 61)
+
+    // 纵轴
+    let bounds = ChargeHistory.yBounds([Sample(time: 0, percent: 62), Sample(time: 1, percent: 80)])
+    check("纵轴包住数据并留余量", bounds.low < 62 && bounds.high > 80)
+    let flatBounds = ChargeHistory.yBounds([Sample(time: 0, percent: 62)])
+    check("平坦数据至少 4 个百分点高",
+          flatBounds.low <= 62 && flatBounds.high >= 62 && flatBounds.high - flatBounds.low >= 4)
+    let topBounds = ChargeHistory.yBounds([Sample(time: 0, percent: 100)])
+    check("纵轴不超过 100%", topBounds.high <= 100 && topBounds.low >= 0)
+    let bottomBounds = ChargeHistory.yBounds([Sample(time: 0, percent: 0)])
+    check("纵轴不低于 0%", bottomBounds.low >= 0 && bottomBounds.high <= 100 && bottomBounds.high > 0)
+
+    // 变化量与时间文案
+    check("变化量末减首", ChargeHistory.delta([
+        Sample(time: 0, percent: 80), Sample(time: 1, percent: 62)
+    ]) == -18)
+    check("单点无变化量", ChargeHistory.delta([Sample(time: 0, percent: 62)]) == nil)
+    check("60 秒显示 1 分钟前", ChargeHistory.spanLabel(60) == "1 分钟前")
+    check("59 分钟不上进位", ChargeHistory.spanLabel(59 * 60) == "59 分钟前")
+    check("60 分钟进位 1 小时前", ChargeHistory.spanLabel(3600) == "1 小时前")
+    check("24 小时前", ChargeHistory.spanLabel(24 * 3600) == "24 小时前")
+
+    print(failures == 0 ? "全部通过" : "有 \(failures) 项不符合预期")
+    exit(failures == 0 ? 0 : 1)
+}
+
 if CommandLine.arguments.contains("--print-lpm-script") {
     let scopeName = ProcessInfo.processInfo.environment["LPM_SCOPE"] ?? "battery"
     let scope: LowPowerModeController.Scope =
@@ -395,6 +478,10 @@ final class PreviewDelegate: NSObject, NSApplicationDelegate {
         if let scenario = env["BP_PREVIEW_SCENARIO"] {
             store.applyPreviewSnapshot(makeSnapshot(scenario))
         }
+        // `BP_PREVIEW_HISTORY=1`：注入演示用的 24 小时电量曲线（文档截图用，不落盘）。
+        if env["BP_PREVIEW_HISTORY"] != nil {
+            ChargeHistoryStore.shared.applyPreview(makePreviewHistory())
+        }
         // `BP_PREVIEW_LPM_FOLLOW=1`：渲染「仅电池时省电」已开启的样子（含提示小字），
         // 用于检查该行在开启态下的高度与对齐。
         if env["BP_PREVIEW_LPM_FOLLOW"] != nil {
@@ -507,6 +594,23 @@ final class PreviewDelegate: NSObject, NSApplicationDelegate {
                 print("WROTE /tmp/batterypower_preview.png")
             }
             exit(0)
+        }
+    }
+
+    /// 演示用的 24 小时电量曲线：先掉电、午间充电、下午再掉到 62%（与预览快照一致）。
+    private func makePreviewHistory() -> [ChargeHistorySample] {
+        let now = Date().timeIntervalSince1970
+        let anchors: [(hoursAgo: Double, percent: Int)] = [
+            (24, 88), (23, 86), (22, 83), (21, 80), (20, 76), (19, 72),
+            (18, 68), (17, 63), (16, 57), (15.5, 52), (15, 46),
+            (14.6, 48), (14.2, 52), (13.8, 57), (13.4, 62), (13, 67),
+            (12.6, 72), (12.2, 77), (11.8, 81), (11.4, 84), (11, 87),
+            (10.5, 89), (10, 90), (9, 90),
+            (8, 88), (7, 85), (6, 82), (5, 78), (4, 75), (3, 71),
+            (2, 68), (1.2, 65), (0.5, 63), (0.2, 62), (0, 62),
+        ]
+        return anchors.map {
+            ChargeHistorySample(time: now - $0.hoursAgo * 3600, percent: $0.percent)
         }
     }
 
